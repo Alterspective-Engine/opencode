@@ -105,7 +105,8 @@ test("forced context pressure in the real browser", async ({ page, request }) =>
   expect((await firstPrompt).ok()).toBe(true)
   console.log("The first browser prompt was accepted.")
   const first = await settled(page, backend, authorization, session.id)
-  const fileAnswer = assistantText(first) === FILE_MARKER
+  const fileIdle = lastIdle(first)
+  const fileAnswer = fileIdle?.outcome === "succeeded" && assistantText(first) === FILE_MARKER
 
   if (fileAnswer)
     await expect(
@@ -115,8 +116,9 @@ test("forced context pressure in the real browser", async ({ page, request }) =>
   const afterFile = fileRoutes.at(-1)?.sequence ?? 0
 
   await prompt(page, backend, session.id, pressurePrompt)
-  const pressure = await settled(page, backend, authorization, session.id, lastIdle(first))
-  const pressureAnswer = assistantText(pressure) === PRESSURE_MARKER
+  const pressure = await settled(page, backend, authorization, session.id, fileIdle?.id)
+  const pressureIdle = lastIdle(pressure)
+  const pressureAnswer = pressureIdle?.outcome === "succeeded" && assistantText(pressure) === PRESSURE_MARKER
 
   if (pressureAnswer)
     await expect(
@@ -127,6 +129,7 @@ test("forced context pressure in the real browser", async ({ page, request }) =>
     (message): message is SessionMessageCompactionCompleted =>
       message.type === "compaction" &&
       message.status === "completed" &&
+      message.reason === "auto" &&
       !first.some((prior) => prior.id === message.id),
   )
 
@@ -136,15 +139,19 @@ test("forced context pressure in the real browser", async ({ page, request }) =>
   await page.reload()
   await expect(page.locator('[data-component="composer-editor"]')).toBeEditable()
   await prompt(page, backend, session.id, recallPrompt)
-  const recalled = await settled(page, backend, authorization, session.id, lastIdle(pressure))
+  const recalled = await settled(page, backend, authorization, session.id, pressureIdle?.id)
+  const recallIdle = lastIdle(recalled)
 
-  const notes = await noteEvidence(fixture, session.id, checkpoint?.reason === "auto" ? checkpoint.id : undefined)
+  const notes = await noteEvidence(fixture, session.id, checkpoint?.id)
   const finalRoutes = await readRoutes(routesFile, session.id, model)
-  const firstAfterCompaction = pressureRoutes.find((route) => route.checkpoint)
+  const firstAfterCompaction = checkpoint && pressureRoutes.find((route) => route.checkpoint)
 
-  const recallFields = assistantText(recalled)
-    .split("|")
-    .map((field) => field.trim().toLowerCase())
+  const recallFields =
+    recallIdle?.outcome === "succeeded"
+      ? assistantText(recalled)
+          .split("|")
+          .map((field) => field.trim().toLowerCase())
+      : []
 
   const result = {
     sessionID: session.id,
@@ -155,9 +162,10 @@ test("forced context pressure in the real browser", async ({ page, request }) =>
     rootChatRequests: finalRoutes.length,
     firstStageRequests: fileRoutes.map((route) => route.sequence),
     pressureStageRequests: pressureRoutes.map((route) => route.sequence),
+    stageOutcomes: { file: fileIdle?.outcome, pressure: pressureIdle?.outcome, reload: recallIdle?.outcome },
     fileAnswer,
     verifiedRead: fileRoutes.some((route) => route.readEvidence),
-    automaticCompaction: checkpoint?.reason === "auto",
+    automaticCompaction: checkpoint !== undefined,
     retainedHistoryPointer: String(checkpoint?.metadata?.keepID ?? "").startsWith("msg_"),
     retainedUserPointer: String(checkpoint?.metadata?.replayUserID ?? "").startsWith("msg_"),
     pressureAnswer,
@@ -215,7 +223,7 @@ async function settled(page: Page, backend: string, authorization: string, sessi
         if (!response.ok()) return false
         // SAFETY: A successful, scoped GET /api/session/:sessionID/context supplies projected session messages.
         messages = ((await response.json()) as { data: SessionMessageInfo[] }).data
-        const idle = lastIdle(messages)
+        const idle = lastIdle(messages)?.id
 
         return idle !== undefined && idle !== previous && messages.at(-1)?.id === idle
       },
@@ -226,7 +234,7 @@ async function settled(page: Page, backend: string, authorization: string, sessi
   return messages
 }
 
-const lastIdle = (messages: SessionMessageInfo[]) => messages.findLast((message) => message.type === "idle")?.id
+const lastIdle = (messages: SessionMessageInfo[]) => messages.findLast((message) => message.type === "idle")
 
 const assistantText = (messages: SessionMessageInfo[]) =>
   messages
