@@ -4,7 +4,6 @@ import { Location } from "@opencode/core/location"
 import { Plugin } from "@opencode/core/plugin"
 import { Session } from "@opencode/core/session"
 import { Agent } from "@opencode/schema/agent"
-import { Event } from "@opencode/schema/event"
 import { Model } from "@opencode/schema/model"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { SessionEvent } from "@opencode/schema/session-event"
@@ -34,13 +33,12 @@ test("handover options preserve existing overrides and require a known model lim
 
 const checkpoint = (directory: string) => ({
   location: { directory: AbsolutePath.make(directory) },
-  metadata: { handoverContextLimit: 70_000 },
+  metadata: { handoverContextLimit: 70_000, handoverExportID: SessionMessage.ID.create() },
   data: {
     sessionID: Session.ID.make("ses_0123456789ab-first"),
     reason: "auto" as const,
     text: "PRIVATE_TRANSCRIPT_CANARY",
   },
-  durable: { seq: Event.Seq.make(11) },
 })
 
 test("exports a private note for a completed automatic checkpoint from a nested directory", async () => {
@@ -60,7 +58,9 @@ test("exports a private note for a completed automatic checkpoint from a nested 
   expect(path.basename(note)).toMatch(/^topic-opencode-[0-9a-f]{64}\.md$/)
   expect(await fs.readFile(note, "utf8")).toContain("status: open")
   expect(await fs.readFile(note, "utf8")).toContain("written: 1970-01-01T00:00:00.000Z")
-  expect(await fs.readFile(note, "utf8")).toContain(`Session: ${event.data.sessionID} (checkpoint 11)`)
+  expect(await fs.readFile(note, "utf8")).toContain(
+    `Session: ${event.data.sessionID} (checkpoint ${event.metadata.handoverExportID})`,
+  )
   expect(await fs.readFile(note, "utf8")).toContain("Worktree changes: 1 status entries")
   expect(await fs.readFile(note, "utf8")).not.toContain("PRIVATE_")
   expect(await fs.readFile(note, "utf8")).not.toContain("changed.txt")
@@ -79,7 +79,7 @@ test("exports a private note for a completed automatic checkpoint from a nested 
   expect(differentSession).not.toBe(note)
   const nextCheckpoint = await exportCommittedHandover({
     ...input,
-    event: { ...event, durable: { seq: Event.Seq.make(12) } },
+    event: { ...event, metadata: { ...event.metadata, handoverExportID: SessionMessage.ID.create() } },
   })
   expect(nextCheckpoint).toBeDefined()
   expect(nextCheckpoint).not.toBe(note)
@@ -100,6 +100,13 @@ test("skips unrelated locations, manual compaction and unknown model limits", as
     await exportCommittedHandover({ ...input, event: { ...event, data: { ...event.data, reason: "manual" } } }),
   ).toBeUndefined()
   expect(await exportCommittedHandover({ ...input, event: { ...event, metadata: undefined } })).toBeUndefined()
+  expect(
+    await exportCommittedHandover({
+      ...input,
+      env: { OPENCODE_HANDOVER_COMPACTION: "1" },
+      event: { ...event, metadata: { handoverContextLimit: 70_000 } },
+    }),
+  ).toBeUndefined()
   expect(await fs.readdir(directory.path)).toEqual([".git"])
 })
 
@@ -120,8 +127,11 @@ testEffect(PluginTestLayer).live("the activated plugin exports a saved checkpoin
       )
 
     const recovered = yield* sessions.create({ location: ref })
-    const recoveryID = SessionMessage.ID.create()
-    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: recovered.id, reason: "auto" })
+    const recoveryStarted = yield* bus.publish(SessionEvent.Compaction.Started, {
+      sessionID: recovered.id,
+      reason: "auto",
+    })
+    const recoveryID = SessionMessage.ID.fromEvent(recoveryStarted.id)
     yield* bus.publish(
       SessionEvent.Compaction.Ended,
       { sessionID: recovered.id, reason: "auto", text: "PRIVATE_RECOVERY_CANARY" },
@@ -146,8 +156,8 @@ testEffect(PluginTestLayer).live("the activated plugin exports a saved checkpoin
     expect(missed).not.toContain("PRIVATE_RECOVERY_CANARY")
 
     const session = yield* sessions.create({ location: ref })
-    const exportID = SessionMessage.ID.create()
-    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: session.id, reason: "auto" })
+    const started = yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: session.id, reason: "auto" })
+    const exportID = SessionMessage.ID.fromEvent(started.id)
     expect(yield* Effect.promise(() => fs.readdir(directory))).toEqual(recoveredFiles)
     const event = yield* bus.publish(
       SessionEvent.Compaction.Ended,
@@ -156,7 +166,7 @@ testEffect(PluginTestLayer).live("the activated plugin exports a saved checkpoin
     )
     expect(event.location).toMatchObject({ directory: location.directory })
     expect(yield* sessions.context(session.id)).toMatchObject([
-      { type: "compaction", status: "completed", summary: "PRIVATE_SUMMARY_CANARY" },
+      { id: exportID, type: "compaction", status: "completed", summary: "PRIVATE_SUMMARY_CANARY" },
     ])
     const files = yield* notes(2)
     expect(files).toHaveLength(2)

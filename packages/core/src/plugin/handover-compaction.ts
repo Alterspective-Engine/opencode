@@ -17,7 +17,6 @@ const RECONCILED_SESSION_LIMIT = 256
 
 type Compaction = Pick<SessionEvent.Compaction.Ended, "location" | "metadata"> & {
   readonly data: Pick<SessionEvent.Compaction.Ended["data"], "sessionID" | "reason" | "native">
-  readonly durable?: Pick<SessionEvent.Compaction.Ended["durable"], "seq">
 }
 
 export const Plugin = define({
@@ -35,7 +34,7 @@ export const Plugin = define({
       // A first step after restart can recover an export interrupted after the database commit.
       const messages = yield* ctx.session.context({ sessionID })
       const latest = messages.findLast((message) => message.type === "compaction" && message.status === "completed")
-      if (!latest || !Schema.is(SessionMessage.ID)(latest.metadata?.["handoverExportID"])) return
+      if (!latest || latest.metadata?.["handoverExportID"] !== latest.id) return
       return {
         location: event.location,
         data: { sessionID, reason: latest.reason, native: latest.native },
@@ -62,7 +61,9 @@ export const Plugin = define({
           // A missing note must not interrupt the already committed session.
           Effect.catch(() => {
             reconciled.delete(event.data.sessionID)
-            return Effect.logWarning("handover-compaction: local note export failed", { sessionID: event.data.sessionID })
+            return Effect.logWarning("handover-compaction: local note export failed", {
+              sessionID: event.data.sessionID,
+            })
           }),
         ),
       ),
@@ -109,9 +110,8 @@ export async function exportCommittedHandover(input: {
   )
     return
 
-  const exportID = event.metadata?.["handoverExportID"]
-  const checkpoint = Schema.is(SessionMessage.ID)(exportID) ? exportID : event.durable?.seq
-  if (checkpoint === undefined) return
+  const checkpoint = event.metadata?.["handoverExportID"]
+  if (!Schema.is(SessionMessage.ID)(checkpoint)) return
 
   const repo = await git(location.directory, [
     "rev-parse",

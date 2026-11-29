@@ -3476,7 +3476,9 @@ describe("SessionRunnerLLM", () => {
       .orderBy(desc(SessionMessageTable.seq))
       .get()
       .pipe(Effect.orDie)
-    expect(stored?.data).toMatchObject({ metadata: { keepID: kept?.id, replayUserID: kept?.id } })
+    expect(stored?.data).toMatchObject({
+      metadata: { keepID: kept?.id, replayUserID: kept?.id, handoverExportID: context[0].id },
+    })
     expect(stored?.data).not.toHaveProperty("recent")
 
     s.requests.length = 0

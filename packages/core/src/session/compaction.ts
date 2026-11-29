@@ -312,8 +312,10 @@ export const layer = Layer.effect(
       const selected = model.context === context ? trigger : { ...trigger, context: model.context }
       // The runner opened the manual compaction's message when it delivered the `/compact` item. An automatic one
       // opens here, before any wait, so a background summary still being written shows as a running compaction.
-      if (trigger.reason !== "manual")
-        yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
+      const started =
+        trigger.reason === "manual"
+          ? undefined
+          : yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
       const swapped = held ? yield* usePrecomputed(selected, held, budget, settings) : undefined
       const compaction = swapped
         ? Effect.succeed(swapped)
@@ -322,7 +324,11 @@ export const layer = Layer.effect(
           : summarize(selected, budget, settings.keep)
       return yield* compaction.pipe(
         Effect.matchEffect({
-          onSuccess: (result) => publish(selected, retainPendingUser(trigger, result)),
+          onSuccess: (result) =>
+            publish(
+              selected,
+              started ? retainPendingUser(trigger, result, SessionMessage.ID.fromEvent(started.id)) : result,
+            ),
           onFailure: (failure) => publish(selected, failure),
         }),
       )
@@ -1007,11 +1013,11 @@ const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: n
 const withKeepID = (result: Result, keepID: SessionMessage.ID): Result =>
   result.metadata?.keepID === undefined ? { ...result, metadata: { ...result.metadata, keepID } } : result
 
-const retainPendingUser = (trigger: Trigger, result: Result): Result => {
-  if (trigger.reason === "manual" || result.native) return result
+const retainPendingUser = (trigger: Trigger, result: Result, checkpoint: SessionMessage.ID): Result => {
+  if (result.native) return result
   const context = trigger.context
   const window = inputWindow(context.model.limit)
-  const metadata = { ...result.metadata, handoverContextLimit: window, handoverExportID: SessionMessage.ID.create() }
+  const metadata = { ...result.metadata, handoverContextLimit: window, handoverExportID: checkpoint }
   const latestIndex = context.messages.findLastIndex((message) => message.type !== "synthetic")
   const latest = context.messages[latestIndex]
   // A freshly delivered prompt still needs a response. The proactive threshold can be much lower than
