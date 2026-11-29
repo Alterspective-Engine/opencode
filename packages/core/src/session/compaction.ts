@@ -30,7 +30,7 @@ import { Token } from "../util/token.js"
 import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
-import type { SessionMessage } from "./message.js"
+import { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
@@ -322,7 +322,7 @@ export const layer = Layer.effect(
           : summarize(selected, budget, settings.keep)
       return yield* compaction.pipe(
         Effect.matchEffect({
-          onSuccess: (result) => publish(selected, result),
+          onSuccess: (result) => publish(selected, retainPendingUser(trigger, result)),
           onFailure: (failure) => publish(selected, failure),
         }),
       )
@@ -416,7 +416,7 @@ export const layer = Layer.effect(
       if (Exit.isFailure(exit)) return undefined
       // Background calls were billed as they finished; the compaction's message still shows what it cost.
       held.usage.forEach((usage) => addSpent(context.session.id, usage))
-      return { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
+      return withKeepID(exit.value, held.keepID)
     })
 
     const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate) => {
@@ -459,9 +459,18 @@ export const layer = Layer.effect(
       const context = trigger.context
       const messages = background?.messages ?? context.messages
       const split = splitConversation(messages, keep)
-      if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
+      // An overflow can arrive on the first request after a checkpoint replayed its pending user.
+      // The serialized request still has that prompt even when history has no other rows to compact.
+      if (
+        split === undefined &&
+        !messages.some(
+          (message) =>
+            message.type === "compaction" && message.status === "completed" && SessionHistory.replayedUser(message),
+        )
+      )
+        return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
-      const keepID = background ? undefined : split.keepID
+      const keepID = background ? undefined : split?.keepID
 
       const previous = previousCompaction(messages)
       const prompt = buildPrompt(previous !== undefined, previous?.summary.includes(LEGACY_HEADING) ?? false)
@@ -527,9 +536,7 @@ export const layer = Layer.effect(
         },
         background,
       )
-      if (!keepID) return result
-      // A compaction hook may choose its own kept range.
-      return { ...result, metadata: { keepID, ...result.metadata } }
+      return keepID ? withKeepID(result, keepID) : result
     })
 
     /**
@@ -993,6 +1000,42 @@ const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: n
   const first = entries[recentStart(entries, keep, previousCompaction(messages))]
   return {
     keepID: first?.message.id,
+  }
+}
+
+// A hook may choose a different kept range. An omitted value leaves the engine's range in place.
+const withKeepID = (result: Result, keepID: SessionMessage.ID): Result =>
+  result.metadata?.keepID === undefined ? { ...result, metadata: { ...result.metadata, keepID } } : result
+
+const retainPendingUser = (trigger: Trigger, result: Result): Result => {
+  if (trigger.reason === "manual" || result.native) return result
+  const context = trigger.context
+  const window = inputWindow(context.model.limit)
+  const metadata = { ...result.metadata, handoverContextLimit: window, handoverExportID: SessionMessage.ID.create() }
+  const latestIndex = context.messages.findLastIndex((message) => message.type !== "synthetic")
+  const latest = context.messages[latestIndex]
+  // A freshly delivered prompt still needs a response. The proactive threshold can be much lower than
+  // the physical window, so give this prompt its own budget beside the historical summary.
+  if (trigger.reason !== "auto" || latest?.type !== "user" || window <= 0) return { ...result, metadata }
+
+  const base = transcript(context, [latest])
+  const pending = estimateRequest({ ...base, tools: context.tools.definitions }) + Token.estimate(result.text) + 256
+  const budget = summaryRoom(context.model.limit, Math.floor(window * RESERVE_SHARE))
+  if (pending > budget) return { ...result, metadata }
+
+  const start = context.messages.findIndex((message) => message.id === result.metadata?.keepID)
+  const keptStart = start < 0 ? latestIndex : Math.min(start, latestIndex)
+  const kept = context.messages.slice(keptStart).filter((message) => message.id !== latest.id)
+  const historical = kept.reduce((sum, message) => sum + Token.estimate(SessionRecentText.messageToText(message)), 0)
+  // The summary may cover only the prefix before the kept range. Never widen that missing span.
+  if (pending + historical > budget) return { ...result, metadata }
+  return {
+    ...result,
+    metadata: {
+      ...metadata,
+      keepID: context.messages[keptStart].id,
+      replayUserID: latest.id,
+    },
   }
 }
 

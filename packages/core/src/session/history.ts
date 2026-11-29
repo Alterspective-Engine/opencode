@@ -21,6 +21,10 @@ const decodeSync = Schema.decodeUnknownSync(SessionMessage.Info)
 const decodeStoredUser = Schema.decodeUnknownEffect(SessionStored.User)
 const decodeMedia = Schema.decodeUnknownEffect(SessionMessage.MediaInfo)
 const PartQueryBatchSize = 500
+const replayedUsers = new WeakMap<SessionMessage.CompactionCompleted, SessionMessage.User>()
+
+/** The original user message awaiting its first response when a summary compaction completed. */
+export const replayedUser = (message: SessionMessage.CompactionCompleted) => replayedUsers.get(message)
 
 /**
  * Which completed compactions bound a history read. Local summaries always do. Native
@@ -250,10 +254,27 @@ const withRecentText = Effect.fnUntraced(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  // The recent text names attachments by mime and name only, so their bytes are never read.
-  const kept = yield* Effect.forEach(yield* withParts(db, rows), decodeStoredRow, { concurrency: 1 })
+  const replayUserID = compaction.metadata?.replayUserID
+  const settled = entries.slice(1).some(({ message }) => message.type === "idle" || message.type === "user")
+  const pending = settled ? undefined : rows.find((row) => row.id === replayUserID && row.type === "user")
+  // Only the pending prompt needs attachment bytes. Historical recent text names attachments by mime and name.
+  const kept = yield* Effect.forEach(
+    yield* withParts(
+      db,
+      rows.filter((row) => row !== pending),
+    ),
+    decodeStoredRow,
+    {
+      concurrency: 1,
+    },
+  )
   const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
-  return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
+  const message = { ...compaction, metadata: { ...compaction.metadata, recent } }
+  if (pending) {
+    const [user] = yield* decodeMessageRows(db, [pending])
+    if (user?.type === "user") replayedUsers.set(message, user)
+  }
+  return [{ ...first, message }, ...entries.slice(1)]
 })
 
 export const load = Effect.fn("SessionHistory.load")(function* (

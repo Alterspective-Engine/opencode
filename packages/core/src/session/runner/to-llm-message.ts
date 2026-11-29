@@ -275,6 +275,7 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, providerMe
       // History selection only keeps native windows the target model can replay.
       if (message.native?.messages !== undefined) return [...decodeNativeWindow(message.native.messages)]
       const kept = SessionRecentText.kept(message)
+      const pending = SessionHistory.replayedUser(message)
       return [
         Message.make({
           id: message.id,
@@ -288,6 +289,7 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, providerMe
             "</conversation-checkpoint>",
           ].join("\n"),
         }),
+        ...(pending ? toLLMMessage(pending, model, providerMetadataKey) : []),
       ]
     }
   }

@@ -945,6 +945,152 @@ it.effect("compaction hooks can supply the summary instead of the model", () =>
   }),
 )
 
+it.effect("automatic compaction replays a pending long prompt as the next user request", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) => editor.configure({ buffer: 196_000, keep: 1_000 }))
+    const session = yield* insertSession(Session.ID.create())
+    const bus = yield* Bus.Service
+    const prompt = textUser(`${"synthetic context ".repeat(2_000)}\nReply with only PRESSURE-OK.`)
+    const messages = [textUser("Earlier request"), measured("Earlier answer", 2_000), prompt]
+    yield* storeMessages(session.id, messages)
+    const context = loaded(session, messages)
+    yield* bus.publish(SessionEvent.Synthetic, { sessionID: session.id, text: "Concurrent child completion" })
+
+    expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "completed" })
+    const history = yield* SessionHistory.load(db, session.id, resolved.ref)
+    const builder = yield* SessionModelRequest.Service
+    const prepared = yield* builder.primary({
+      ...context,
+      agent: context.agent.id,
+      ...SessionModelRequest.baseTranscript({ ...context, agent: context.agent.info, messages: history }),
+    })
+
+    expect(prepared.request.messages.at(-1)).toMatchObject({
+      id: prompt.id,
+      role: "user",
+      content: [{ type: "text", text: prompt.text }],
+    })
+    expect(JSON.stringify(prepared.request.messages.slice(0, -1))).not.toContain("PRESSURE-OK")
+    expect(JSON.stringify(prepared.request.messages.slice(0, -1))).toContain("Concurrent child completion")
+    expect(yield* compaction.compact({ reason: "auto", context: loaded(session, history) })).toEqual({
+      status: "skipped",
+    })
+    expect(yield* compaction.compact({ reason: "overflow", context: loaded(session, history) })).toEqual({
+      status: "completed",
+    })
+    const recovered = yield* SessionHistory.load(db, session.id, resolved.ref)
+    expect(recovered[0]?.metadata?.replayUserID).toBeUndefined()
+  }),
+)
+
+it.effect("a reused background summary keeps a pending prompt outside historical context", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const compaction = yield* enablePrecompute
+    const session = yield* insertSession(Session.ID.create())
+    const { near, anchor } = precomputeHistory()
+    const user = textUser("Answer only with the active request marker.")
+    const child = SessionMessage.Synthetic.make({
+      id: SessionMessage.ID.create(),
+      type: "synthetic",
+      text: "A child completed before the summary started.",
+      time: { created: DateTime.makeUnsafe(0) },
+    })
+    const messages = [...near, user, child]
+    yield* storeMessages(session.id, messages)
+    yield* compaction.precompute(Effect.succeed(loaded(session, near)))
+
+    expect(
+      yield* compaction.compact({
+        reason: "auto",
+        context: loaded(session, messages),
+        estimate: { measured: 182_000, estimated: 0 },
+      }),
+    ).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(1)
+    expect(JSON.stringify(requests[0].messages)).not.toContain(user.text)
+    const history = yield* SessionHistory.load(db, session.id, resolved.ref)
+    expect(history[0]).toMatchObject({ type: "compaction", metadata: { keepID: anchor.id, replayUserID: user.id } })
+    const request = toLLMMessages(history, resolved.ref)
+    expect(request.at(-1)).toMatchObject({ id: user.id, role: "user", content: [{ type: "text", text: user.text }] })
+    expect(JSON.stringify(request.slice(0, -1))).not.toContain(user.text)
+    expect(JSON.stringify(request.slice(0, -1))).toContain(child.text)
+
+    const childID = Session.ID.create()
+    const bus = yield* Bus.Service
+    yield* bus.publish(SessionEvent.Forked, {
+      sessionID: childID,
+      parentID: session.id,
+      boundary: { type: "through", messageID: history[0].id },
+    })
+    const forked = yield* SessionHistory.load(db, childID, resolved.ref)
+    expect(forked[0]?.metadata?.handoverExportID).toBeUndefined()
+    const forkedRequest = toLLMMessages(forked, resolved.ref)
+    expect(forkedRequest.at(-1)).toMatchObject({ role: "user", content: [{ type: "text", text: user.text }] })
+    expect(forkedRequest.at(-1)?.id).not.toBe(user.id)
+  }),
+)
+
+it.effect("pending replay does not discard text outside a prefix-only summary", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const compaction = yield* SessionCompaction.Service
+    const session = yield* insertSession(Session.ID.create())
+    const kept = textUser(`${tokenText(11_000)}\nKeep this earlier instruction.`)
+    const latest = textUser(`${tokenText(10_000)}\nKeep this current instruction.`)
+    const messages = [textUser("Covered by the summary"), kept, latest]
+    yield* storeMessages(session.id, messages)
+    const context = {
+      ...loaded(session, messages),
+      model: { ...resolved, limit: { context: 20_000, output: 2_000 } },
+    }
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "compaction", (event) =>
+      Effect.sync(() => {
+        event.result = { summary: "## Objective\n- Earlier prefix", metadata: { keepID: kept.id } }
+      }),
+    )
+
+    expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "completed" })
+    const history = yield* SessionHistory.load(db, session.id, resolved.ref)
+    expect(history[0]).toMatchObject({ type: "compaction", metadata: { keepID: kept.id } })
+    expect(history[0]?.metadata?.replayUserID).toBeUndefined()
+    const request = JSON.stringify(toLLMMessages(history, resolved.ref))
+    expect(request).toContain("Keep this earlier instruction.")
+    expect(request).toContain("Keep this current instruction.")
+  }),
+)
+
+it.effect("pending replay budgets a trailing synthetic even with no original keep anchor", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const compaction = yield* SessionCompaction.Service
+    const session = yield* insertSession(Session.ID.create())
+    const messages = [
+      textUser("Keep the latest request, within the model's limit."),
+      SessionMessage.Synthetic.make({
+        id: SessionMessage.ID.create(),
+        type: "synthetic",
+        text: tokenText(19_000),
+        time: { created: DateTime.makeUnsafe(0) },
+      }),
+    ]
+    yield* storeMessages(session.id, messages)
+    const context = {
+      ...loaded(session, messages),
+      model: { ...resolved, limit: { context: 20_000, output: 2_000 } },
+    }
+
+    expect(yield* compaction.compact({ reason: "auto", context })).toEqual({ status: "completed" })
+    const history = yield* SessionHistory.load(db, session.id, resolved.ref)
+    expect(history[0]?.metadata?.replayUserID).toBeUndefined()
+  }),
+)
+
 it.effect("native compaction fails without a model call on a route that cannot compact", () =>
   Effect.gen(function* () {
     requests = []
