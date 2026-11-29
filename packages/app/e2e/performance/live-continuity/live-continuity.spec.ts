@@ -144,7 +144,11 @@ test("forced context pressure in the real browser", async ({ page, request }) =>
 
   const notes = await noteEvidence(fixture, session.id, checkpoint?.id)
   const finalRoutes = await readRoutes(routesFile, session.id, model)
-  const firstAfterCompaction = checkpoint && pressureRoutes.find((route) => route.checkpoint)
+  // The first checkpoint-bearing request proves replay of the new checkpoint only if the file stage had none.
+  const firstAfterCompaction =
+    checkpoint && !fileRoutes.some((route) => route.checkpoint)
+      ? pressureRoutes.find((route) => route.checkpoint)
+      : undefined
 
   const recallFields =
     recallIdle?.outcome === "succeeded"
