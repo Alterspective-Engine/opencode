@@ -1,8 +1,8 @@
 name: opencodealt-release
 
 # Fork-only (#90, #97): builds opencodealt for Windows x64 and Linux x64 and publishes both as an
-# EDGE release (a GitHub pre-release) on every code merge to dev. opencodealt-promote.yml later
-# marks a soaked edge release as stable (GitHub "Latest"). AI Office installs stable by default
+# EDGE release (a GitHub pre-release) on every code merge to dev. A human can approve promotion
+# of an exact edge release through opencodealt-promote.yml. AI Office installs stable by default
 # (`aio opencode install`) and the newest edge with `aio opencode install --edge`; both check the
 # .sha256.
 #
@@ -29,7 +29,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 # One build at a time. A merge that lands while a build runs waits; if several land, only the
 # newest waiting one is built (GitHub keeps one pending run per group).
@@ -53,11 +53,16 @@ jobs:
         id: version
         shell: bash
         run: |
-          base=$(node -p "require('./packages/cli/package.json').version")
+          set -euo pipefail
+          base=$(node -p 'JSON.parse(require("node:fs").readFileSync("./packages/cli/package.json", "utf8")).version')
+          if [[ ! $base =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+            echo "Invalid CLI package version" >&2
+            exit 1
+          fi
+          sha=$(git rev-parse HEAD)
           version="${base}-alt.${GITHUB_RUN_NUMBER}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "opencodealt $version from $(git rev-parse --short HEAD)"
+          printf 'version=%s\nsha=%s\n' "$version" "$sha" >> "$GITHUB_OUTPUT"
+          echo "opencodealt $version from $sha"
 
   build:
     needs: version
@@ -74,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/setup-bun
@@ -142,7 +147,9 @@ jobs:
 
   publish:
     needs: [version, build]
-    if: ${{ !inputs.dry_run }}
+    if: ${{ !inputs.dry_run && github.repository == 'Alter-Igor/opencode' && github.ref == 'refs/heads/dev' }}
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -157,15 +164,39 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
           SHA: ${{ needs.version.outputs.sha }}
         run: |
-          ls -l release
-          gh release create "opencodealt-v${VERSION}" \
-            release/opencodealt-windows-x64.zip \
-            release/opencodealt-windows-x64.zip.sha256 \
-            release/opencodealt-linux-x64.zip \
-            release/opencodealt-linux-x64.zip.sha256 \
+          set -euo pipefail
+          if [[ ! $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?-alt\.[0-9]+$ || ! $SHA =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid pinned build version or SHA" >&2
+            exit 1
+          fi
+          assets=(
+            release/opencodealt-windows-x64.zip
+            release/opencodealt-windows-x64.zip.sha256
+            release/opencodealt-linux-x64.zip
+            release/opencodealt-linux-x64.zip.sha256
+          )
+          if [[ -L release ]]; then
+            echo "Release directory must not be a symbolic link" >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            if [[ ! -f $asset || ! -s $asset || -L $asset ]]; then
+              echo "Missing or invalid release asset: $asset" >&2
+              exit 1
+            fi
+          done
+          tag="opencodealt-v${VERSION}"
+          if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" --silent; then
+            actual=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object | select(.type == "commit") | .sha')
+            if [ "$actual" != "$SHA" ]; then
+              echo "Release tag $tag must point to the build commit $SHA" >&2
+              exit 1
+            fi
+          fi
+          gh release create "$tag" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$SHA" \
+            --verify-tag \
             --title "opencodealt ${VERSION}" \
             --prerelease \
             --latest=false \
-            --notes "Edge build of opencodealt ${VERSION}, from ${SHA}. Try it with \`aio opencode install --edge\` (AI Office). It becomes stable on its own after a 3-day soak if no newer edge build lands and no issue labelled \`release-hold\` is open. User guide: https://aio.alterspective.com.au/app/ai-os/opencodealt"
+            --notes "Edge build of opencodealt ${VERSION}, from ${SHA}. Try it with \`aio opencode install --edge\` (AI Office). Stable promotion requires a manual dispatch with this tag and SHA and human approval after a three-day soak. User guide: https://aio.alterspective.com.au/app/ai-os/opencodealt"

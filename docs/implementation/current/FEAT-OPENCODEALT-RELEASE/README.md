@@ -31,19 +31,26 @@ This repo's `.opencode/` folder (CAS bridge tools, project MCP list, project plu
 | Channel | What it is | Who gets it |
 |---|---|---|
 | **edge** | Every code merge to `dev` builds and publishes a GitHub **pre-release** (`opencodealt-release.yml`; docs-only changes are skipped). | People who chose `aio opencode install --edge` |
-| **stable** | An edge release promoted to a normal release marked **Latest**. Same files, no rebuild. | Everyone else (the default) |
+| **stable** | A published release marked **Latest** after human approval. Promotion uses the existing files and does not rebuild. | Everyone else (the default) |
 
-**Promotion** (`opencodealt-promote.yml`, daily 07:17 AEST, script `.github/scripts/opencodealt-promote.sh`): the newest release is promoted when it is a pre-release, at least 3 days old, and no issue labelled `release-hold` is open. "Newest" means no newer edge build has landed since, so a busy week waits for a quiet one.
+### Promote or roll back stable
 
-- **Stop promotions:** open an issue labelled `release-hold`. Close it to resume.
-- **Promote now / roll back:** Actions → `opencodealt-promote` → Run with `tag` set. An older tag makes that release Latest again.
-- **Dry run:** the same, with `dry_run` ticked.
+In Actions → `opencodealt-promote`, dispatch on `dev` with the exact release tag and its full commit SHA. `dry_run` defaults to on and uses read-only credentials. Review the workflow summary and clear `dry_run` in a fresh dispatch when the target is ready. A required reviewer approves the `opencodealt-stable` environment for that run.
+
+- **Promote** selects a newer edge release whose commit includes the current stable commit. The release must be at least three days old. An open `release-hold` issue blocks promotion.
+- **Rollback** selects an older release that previously reached stable and belongs to the same commit history. It requires the same approval. The soak and `release-hold` apply to forward promotions so an emergency rollback can still proceed.
+
+Moving **Latest** back changes what new stable installs receive. Clients already on a higher version do not offer a downgrade. To deliver a recovery update to those clients, build and promote a new, higher version containing the revert or fix.
+
+The repository owner must configure `opencodealt-stable` with required reviewers, restrict deployments to `dev`, and disallow admin bypass. Add a release credential scoped to this repository with **Contents: write** as the environment secret `OPENCODEALT_STABLE_RELEASE_TOKEN`. Keep that secret at environment scope. Protect `opencodealt-v*` tags from updates and deletion. The workflow's default token is read-only. A missing credential, missing reviewer rule, or missing human approval record all block the write. Dispatch a fresh run after a failure so each write has its own approval record.
+
+Run `bash .github/scripts/opencodealt-promote.test.sh` to exercise the release checks with a fake GitHub CLI and no network requests.
 
 **Inside opencodealt:** the build reads its channel from `<install root>\channel` (AI Office writes it) or `OPENCODEALT_RELEASE_CHANNEL`. Edge checks all releases; stable checks Latest. It only ever offers a strictly newer version, so an edge build is never asked to step back to stable. `opencodealt upgrade` follows the same rule.
 
 ## How to release by hand
 
-Not needed any more: merges release themselves. To build a specific commit: Actions → `opencodealt-release` → Run workflow with `ref`.
+Code merges publish edge releases automatically. To build a specific commit for edge, run `opencodealt-release` on `dev` with `ref`. The workflow resolves the source ref once and uses that commit for both builds and the release tag. Source and build jobs have read-only repository access. Only the `dev` workflow in `Alter-Igor/opencode` can publish, in a separate job that uploads the packaged files without running build code.
 
 ## Evidence (2026-10-04, local, before the PR)
 
