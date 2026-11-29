@@ -21,10 +21,15 @@ const decodeSync = Schema.decodeUnknownSync(SessionMessage.Info)
 const decodeStoredUser = Schema.decodeUnknownEffect(SessionStored.User)
 const decodeMedia = Schema.decodeUnknownEffect(SessionMessage.MediaInfo)
 const PartQueryBatchSize = 500
-const replayedUsers = new WeakMap<SessionMessage.CompactionCompleted, SessionMessage.User>()
+const compactionContext = new WeakMap<
+  SessionMessage.CompactionCompleted,
+  { readonly pending?: SessionMessage.User; readonly evidence: string }
+>()
 
 /** The original user message awaiting its first response when a summary compaction completed. */
-export const replayedUser = (message: SessionMessage.CompactionCompleted) => replayedUsers.get(message)
+export const replayedUser = (message: SessionMessage.CompactionCompleted) => compactionContext.get(message)?.pending
+
+export const userEvidence = (message: SessionMessage.CompactionCompleted) => compactionContext.get(message)?.evidence
 
 /**
  * Which completed compactions bound a history read. Local summaries always do. Native
@@ -232,49 +237,97 @@ const withRecentText = Effect.fnUntraced(function* (
   const first = entries[0]
   const compaction = first?.message
   if (compaction?.type !== "compaction" || compaction.status !== "completed") return entries
+  const evidenceLimit = SessionRecentText.evidenceLimit(compaction.metadata?.historicalUserChars)
+  const evidenceIDs = evidenceLimit ? SessionRecentText.evidenceIDs(compaction.metadata?.historicalUserIDs) : []
   const keepID = compaction.metadata?.keepID
-  if (!Schema.is(SessionMessage.ID)(keepID)) return entries
-  const start = yield* db
-    .select({ seq: SessionMessageTable.seq })
-    .from(SessionMessageTable)
-    .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
-    .get()
-    .pipe(Effect.orDie)
-  if (!start) return entries
+  const start = Schema.is(SessionMessage.ID)(keepID)
+    ? yield* db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.id, keepID)))
+        .get()
+        .pipe(Effect.orDie)
+    : undefined
+  if (!start && evidenceIDs.length === 0) return entries
+  const rows = start
+    ? yield* db
+        .select()
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            gte(SessionMessageTable.seq, start.seq),
+            lt(SessionMessageTable.seq, first.seq),
+          ),
+        )
+        .orderBy(asc(SessionMessageTable.seq))
+        .all()
+        .pipe(Effect.orDie)
+    : []
+  const replayUserID = compaction.metadata?.replayUserID
+  const settled = entries.slice(1).some(({ message }) => message.type === "idle" || message.type === "user")
+  const replay = rows.find((row) => row.id === replayUserID && row.type === "user")
+  const pending = settled ? undefined : replay
+  const recentRows = rows.filter((row) => row !== pending)
+  const seen = new Set(recentRows.filter((row) => row !== replay).map((row) => row.id))
+  const missing = evidenceIDs.filter((id) => id !== pending?.id && !seen.has(id))
+  const evidence = yield* readUserEvidence(db, sessionID, first.seq, missing, evidenceLimit)
+  // Only the pending prompt needs attachment bytes. Historical recent text names attachments by mime and name.
+  const kept = yield* Effect.forEach(yield* withParts(db, recentRows), decodeStoredRow, { concurrency: 1 })
+  // A settled replay trades its full text for bounded evidence only if that evidence actually rendered.
+  const boundedReplay = replay && evidence.ids.includes(replay.id) ? replay.id : undefined
+  const recent = start
+    ? kept
+        .map((message) =>
+          message.type === "user" && message.id === boundedReplay
+            ? SessionRecentText.userContext(message)
+            : SessionRecentText.messageToText(message),
+        )
+        .filter(Boolean)
+        .join("\n\n")
+    : compaction.metadata?.recent
+  const message = { ...compaction, metadata: { ...compaction.metadata, recent } }
+  const [user] = pending ? yield* decodeMessageRows(db, [pending]) : []
+  if (evidence.text || user?.type === "user")
+    compactionContext.set(message, { evidence: evidence.text, pending: user?.type === "user" ? user : undefined })
+  return [{ ...first, message }, ...entries.slice(1)]
+})
+
+const readUserEvidence = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  before: number,
+  ids: readonly SessionMessage.ID[],
+  limit: number,
+): Effect.fn.Return<{ text: string; ids: SessionMessage.ID[] }> {
+  if (ids.length === 0) return { text: "", ids: [] }
+  const text = sql`json_extract(${SessionMessageTable.data}, '$.text')`
+  // Read only text edges. The renderer takes at most 1,024 characters of either an intact message or these edges.
   const rows = yield* db
-    .select()
+    .select({
+      id: SessionMessageTable.id,
+      text: sql<unknown>`case when length(${text}) > 2048 then substr(${text}, 1, 1024) || substr(${text}, -1024) else ${text} end`,
+    })
     .from(SessionMessageTable)
     .where(
       and(
         eq(SessionMessageTable.session_id, sessionID),
-        gte(SessionMessageTable.seq, start.seq),
-        lt(SessionMessageTable.seq, first.seq),
+        eq(SessionMessageTable.type, "user"),
+        inArray(SessionMessageTable.id, ids),
+        lt(SessionMessageTable.seq, before),
       ),
     )
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  const replayUserID = compaction.metadata?.replayUserID
-  const settled = entries.slice(1).some(({ message }) => message.type === "idle" || message.type === "user")
-  const pending = settled ? undefined : rows.find((row) => row.id === replayUserID && row.type === "user")
-  // Only the pending prompt needs attachment bytes. Historical recent text names attachments by mime and name.
-  const kept = yield* Effect.forEach(
-    yield* withParts(
-      db,
-      rows.filter((row) => row !== pending),
-    ),
-    decodeStoredRow,
-    {
-      concurrency: 1,
-    },
+  const sources = rows.flatMap((row) =>
+    typeof row.text === "string" && row.text ? [{ id: row.id, text: row.text }] : [],
   )
-  const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
-  const message = { ...compaction, metadata: { ...compaction.metadata, recent } }
-  if (pending) {
-    const [user] = yield* decodeMessageRows(db, [pending])
-    if (user?.type === "user") replayedUsers.set(message, user)
-  }
-  return [{ ...first, message }, ...entries.slice(1)]
+  const rendered = SessionRecentText.userEvidence(
+    sources.map((source) => source.text),
+    limit,
+  )
+  return { text: rendered, ids: rendered ? sources.map((source) => source.id) : [] }
 })
 
 export const load = Effect.fn("SessionHistory.load")(function* (

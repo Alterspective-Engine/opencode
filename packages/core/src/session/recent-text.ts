@@ -1,9 +1,45 @@
 export * as SessionRecentText from "./recent-text.js"
 
-import type { SessionMessage } from "./message.js"
+import { Schema } from "effect"
+import { SessionMessage } from "./message.js"
 import type { SessionStored } from "./stored.js"
 
 const TOOL_OUTPUT_MAX_CHARS = 1_250
+export const USER_EVIDENCE_MAX_CHARS = 4_096
+export const USER_EVIDENCE_MAX_MESSAGES = 8
+
+export const evidenceIDs = (value: unknown) =>
+  Array.isArray(value) ? value.slice(-USER_EVIDENCE_MAX_MESSAGES).filter(Schema.is(SessionMessage.ID)) : []
+
+export const evidenceLimit = (value: unknown) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? Math.min(value, USER_EVIDENCE_MAX_CHARS) : 0
+
+/** Preserve short user statements exactly. An oversized message gets both edges, within its share of the budget. */
+export function userEvidence(texts: readonly string[], limit: number) {
+  const separator = "\n\n"
+  const prefix = "[User wrote]: "
+  const omission = "\n[excerpt omitted]\n"
+  const share = Math.min(1_024, Math.floor(limit / texts.length)) - prefix.length - separator.length
+  if (texts.length === 0 || share <= omission.length) return ""
+  return texts
+    .map((text) => {
+      // A quoted statement must stay inside the checkpoint that contains it.
+      const safe = text.replace(
+        /<(?=\/?(?:conversation-checkpoint|summary|recent-context|historical-user-evidence)\b)/gi,
+        "‹",
+      )
+      if (safe.length <= share) return prefix + safe
+      const head = Math.floor((share - omission.length) / 2)
+      const tail = share - omission.length - head
+      return (
+        prefix +
+        safe.slice(0, head).replace(/[\uD800-\uDBFF]$/, "") +
+        omission +
+        safe.slice(-tail).replace(/^[\uDC00-\uDFFF]/, "")
+      )
+    })
+    .join(separator)
+}
 
 /**
  * The text of the messages a summary compaction kept verbatim. History rebuilds it from `metadata.keepID`;
@@ -11,6 +47,20 @@ const TOOL_OUTPUT_MAX_CHARS = 1_250
  */
 export const kept = (message: SessionMessage.CompactionCompleted) =>
   typeof message.metadata?.recent === "string" ? message.metadata.recent : ""
+
+/** Labels for retained user context never need attachment bytes. */
+export function userContext(message: SessionMessage.User | SessionStored.User, text?: string) {
+  const skills =
+    message.skills?.flatMap((skill) =>
+      skill.text === undefined ? [] : [`[Skill activated: ${skill.name}]\n${skill.text}`],
+    ) ?? []
+  const files =
+    message.files?.map((file) => {
+      const name = file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment")
+      return `[Attached ${file.mime}: ${name}]`
+    }) ?? []
+  return [...skills, ...(text === undefined ? [] : [`[User]: ${text}`]), ...files].join("\n")
+}
 
 /** One message as the recent, verbatim part of a summary shows it. Empty for messages that part leaves out. */
 export const messageToText = (message: SessionMessage.Info | SessionStored.User): string => {
@@ -20,18 +70,8 @@ export const messageToText = (message: SessionMessage.Info | SessionStored.User)
     case "system":
       return ""
 
-    case "user": {
-      const skills =
-        message.skills?.flatMap((skill) =>
-          skill.text === undefined ? [] : [`[Skill activated: ${skill.name}]\n${skill.text}`],
-        ) ?? []
-      const files =
-        message.files?.map((file) => {
-          const name = file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment")
-          return `[Attached ${file.mime}: ${name}]`
-        }) ?? []
-      return [...skills, `[User]: ${message.text}`, ...files].join("\n")
-    }
+    case "user":
+      return userContext(message, message.text)
 
     case "location-switched":
       return `[User]: The working directory has been changed to ${message.location.directory}.`

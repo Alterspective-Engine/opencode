@@ -10,9 +10,11 @@ In the browser baseline, Synapse Ornith 35B and Flash-Next both recalled five re
 
 The first delivery gives the latest unanswered prompt its original role and identity after textual automatic compaction, if it fits the active model's usable window. It exports only a private reference to a completed checkpoint. Small-model sessions can read a specific file in bounded pages and search a specific path within a capped number of results. Existing session permissions still apply.
 
+A matched follow-up exposed a separate historical recall failure. Ornith returned the correct immediate reply, then recalled one of five facts and reversed a recorded denial. Its first summary omitted four facts. OpenCode now uses references to bounded original user text so the model can check earlier wording against the summary. The text stays historical and cannot authorize a new action. The handover note stays a private checkpoint reference. [Historical recall regression](https://github.com/Alter-Igor/opencode/issues/320)
+
 ## Verification
 
-- From `packages/core`, run `bun test test/session-compaction.test.ts test/session-compaction-transport.test.ts test/session-native-compaction.test.ts test/plugin/handover-compaction.test.ts test/plugin/small-model-delegation.test.ts`.
+- From `packages/core`, run `bun test test/session-runner.test.ts test/session-compaction.test.ts test/session-compaction-transport.test.ts test/session-native-compaction.test.ts test/plugin/handover-compaction.test.ts test/plugin/small-model-delegation.test.ts`.
 - Run `bun run check` from the repository root and `bun run typecheck` from `packages/core`.
 - Through the real web app and a disposable server, pin each on-prem model with `local-only` enforced. Ask for a value held only in a fixture file. Trigger automatic compaction, inspect the next provider request, and score the final instruction separately from later recall. Open the same session after a backend restart and verify the note and checkout reference.
 

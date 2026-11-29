@@ -26,6 +26,7 @@ import { Project } from "@opencode/schema/project"
 import { AbsolutePath, RelativePath } from "../schema.js"
 import type { SessionSchema } from "./schema.js"
 import { SessionHistory } from "./history.js"
+import { SessionRecentText } from "./recent-text.js"
 import { ProjectTable } from "../project/sql.js"
 import { redactedCopy, redactedDurableEventData, redactedToolPart } from "../util/secret-redaction.js"
 
@@ -232,38 +233,35 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
         delete metadata.handoverExportID
         delete metadata.handoverContextLimit
         const compaction = { ...copy, data: { ...copy.data, metadata } }
-        // A summary references the first message it kept, which the fork copied under a new ID.
+        // A summary's conversation references must point at copied rows in the child.
         const keepID = metadata.keepID
-        if (!Schema.is(SessionMessage.ID)(keepID)) return compaction
         const replayUserID = metadata.replayUserID
+        const evidence = SessionRecentText.evidenceIDs(metadata.historicalUserIDs)
+        const pointers = [...new Set([keepID, replayUserID, ...evidence].filter(Schema.is(SessionMessage.ID)))]
+        if (pointers.length === 0) return compaction
         const retained = yield* db
-          .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
+          .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq, type: SessionMessageTable.type })
           .from(SessionMessageTable)
           .where(
             and(
               eq(SessionMessageTable.session_id, event.data.parentID),
-              inArray(
-                SessionMessageTable.id,
-                Schema.is(SessionMessage.ID)(replayUserID) ? [keepID, replayUserID] : [keepID],
-              ),
+              lt(SessionMessageTable.seq, row.seq),
+              inArray(SessionMessageTable.id, pointers),
             ),
           )
           .all()
           .pipe(Effect.orDie)
         const kept = retained.find((message) => message.id === keepID)
-        if (!kept) return compaction
-        const replayed = retained.find((message) => message.id === replayUserID)
-        return {
-          ...copy,
-          data: {
-            ...copy.data,
-            metadata: {
-              ...metadata,
-              keepID: forkedID(kept.seq),
-              ...(replayed ? { replayUserID: forkedID(replayed.seq) } : {}),
-            },
-          },
+        if (kept) metadata.keepID = forkedID(kept.seq)
+        const replayed = retained.find((message) => message.id === replayUserID && message.type === "user")
+        if (replayed) metadata.replayUserID = forkedID(replayed.seq)
+        if (evidence.length > 0) {
+          const copied = new Map(
+            retained.filter((message) => message.type === "user").map((message) => [message.id, forkedID(message.seq)]),
+          )
+          metadata.historicalUserIDs = evidence.flatMap((id) => copied.get(id) ?? [])
         }
+        return compaction
       }),
     )
     yield* db.insert(SessionMessageTable).values(values).run().pipe(Effect.orDie)

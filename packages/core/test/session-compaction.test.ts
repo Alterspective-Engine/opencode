@@ -983,6 +983,152 @@ it.effect("automatic compaction replays a pending long prompt as the next user r
     })
     const recovered = yield* SessionHistory.load(db, session.id, resolved.ref)
     expect(recovered[0]?.metadata?.replayUserID).toBeUndefined()
+    expect(recovered[0]?.metadata?.historicalUserIDs).toBeUndefined()
+  }),
+)
+
+it.effect("keeps exact user evidence through two automatic compactions and remaps it in a fork", () =>
+  Effect.gen(function* () {
+    requests = []
+    const db = (yield* Database.Service).db
+    const bus = yield* Bus.Service
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) => editor.configure({ buffer: 196_000, keep: 1_000 }))
+    const session = yield* insertSession(Session.ID.create())
+    const source = textUser(
+      "Remember system COPPER-KITE-17, warehouse BAY-DELTA, outbound release denied, and signed revision 728. Read verification.txt.",
+    )
+    const attachment = {
+      name: "pressure.png",
+      mime: "image/png",
+      data: "Y2FuYXJ5",
+      source: { type: "inline" as const },
+    }
+    const pressure = SessionMessage.User.make({
+      ...textUser(
+        `Remember review code ALMOND-695.\n${"synthetic middle marker ".repeat(2_300)}\nReply with only PRESSURE-OK.`,
+      ),
+      files: [attachment],
+      skills: [{ id: Skill.ID.make("fixture"), name: Skill.Name.make("Fixture Skill"), text: "Preserve the fixture." }],
+    })
+    const messages = [
+      source,
+      measured("The file contains HARBOR-922. I thought release was authorized.", 2_000),
+      pressure,
+    ]
+    yield* storeMessages(session.id, messages)
+
+    expect(yield* compaction.compact({ reason: "auto", context: loaded(session, messages) })).toEqual({
+      status: "completed",
+    })
+    const first = yield* SessionHistory.load(db, session.id, resolved.ref)
+    const firstRequest = toLLMMessages(first, resolved.ref)
+    expect(first[0]?.metadata?.historicalUserIDs).toEqual([source.id, pressure.id])
+    expect(firstRequest).toHaveLength(2)
+    expect(firstRequest[1]).toMatchObject({
+      id: pressure.id,
+      role: "user",
+      content: expect.arrayContaining([{ type: "text", text: pressure.text }]),
+    })
+    expect(JSON.stringify(firstRequest[0])).toContain(source.text)
+    expect(JSON.stringify(firstRequest[0])).not.toContain("ALMOND-695")
+    expect(JSON.stringify(firstRequest[0])).not.toContain("release was authorized")
+
+    yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID: session.id })
+    const recall = textUser("Recall the system, warehouse, release decision, signed revision, and review code.")
+    yield* bus.publish(SessionEvent.InboxEnqueued, {
+      sessionID: session.id,
+      inboxID: recall.id,
+      item: { type: "user", payload: { text: recall.text }, delivery: "steer" },
+    })
+    yield* bus.publish(SessionEvent.InboxDelivered, { sessionID: session.id, inboxID: recall.id })
+    const settled = yield* SessionHistory.load(db, session.id, resolved.ref)
+    const settledRequest = JSON.stringify(toLLMMessages(settled, resolved.ref))
+    expect(settledRequest).toContain("[excerpt omitted]")
+    expect(settledRequest).not.toContain(pressure.text.slice(2_000, 7_000))
+    expect(settledRequest).toContain("PRESSURE-OK")
+    expect(settledRequest).toContain("[Attached image/png: pressure.png]")
+    expect(settledRequest).toContain("[Skill activated: Fixture Skill]")
+    expect(settledRequest).not.toContain(attachment.data)
+
+    expect(
+      yield* compaction.compact({
+        reason: "auto",
+        context: loaded(session, settled),
+        estimate: { measured: 8_000, estimated: 0 },
+      }),
+    ).toEqual({ status: "completed" })
+    const resumed = yield* SessionHistory.load(db, session.id, resolved.ref)
+    const resumedRequest = toLLMMessages(resumed, resolved.ref)
+    expect(resumed[0]?.metadata?.historicalUserIDs).toEqual([source.id, pressure.id, recall.id])
+    const historical = JSON.stringify(resumedRequest[0])
+    const facts = ["COPPER-KITE-17", "BAY-DELTA", "outbound release denied", "signed revision 728", "ALMOND-695"]
+    for (const fact of facts) expect(historical).toContain(fact)
+    expect(historical).not.toContain(recall.text)
+    expect(resumedRequest[1]).toMatchObject({
+      id: recall.id,
+      role: "user",
+      content: [{ type: "text", text: recall.text }],
+    })
+
+    const child = Session.ID.create()
+    yield* bus.publish(SessionEvent.Forked, {
+      sessionID: child,
+      parentID: session.id,
+      boundary: { type: "through", messageID: resumed[0].id },
+    })
+    const copied = yield* SessionHistory.load(db, child, resolved.ref)
+    expect(copied[0]?.metadata?.historicalUserIDs).toHaveLength(3)
+    expect(copied[0]?.metadata?.historicalUserIDs).not.toEqual(resumed[0]?.metadata?.historicalUserIDs)
+    const copiedRequest = toLLMMessages(copied, resolved.ref)
+    for (const fact of facts) expect(JSON.stringify(copiedRequest[0])).toContain(fact)
+    expect(copiedRequest[1]).toMatchObject({ role: "user", content: [{ type: "text", text: recall.text }] })
+
+    const beforeOverflow = requests.length
+    expect(
+      yield* compaction.compact({
+        reason: "overflow",
+        context: loaded(session, resumed),
+        estimate: { measured: 20_000, estimated: 0 },
+      }),
+    ).toEqual({ status: "completed" })
+    const shrunk = JSON.stringify(requests[beforeOverflow]?.messages)
+    for (const fact of facts) expect(shrunk).toContain(fact)
+  }),
+)
+
+it.effect("keeps settled text when evidence cannot render and carries evidence IDs through a tight compaction", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) => editor.configure({ buffer: 196_000, keep: 1 }))
+    const session = yield* insertSession(Session.ID.create())
+    const prior = Array.from({ length: 7 }, (_, index) => textUser(`Earlier bounded statement ${index}`))
+    const replay = textUser(`Prior constraint denied. ${"settled replay text ".repeat(80)}`)
+    const ids = [...prior.map((message) => message.id), replay.id]
+    const checkpoint = SessionMessage.CompactionCompleted.make({
+      ...completedSummary("Earlier work"),
+      metadata: { historicalUserIDs: ids, historicalUserChars: 256, keepID: replay.id, replayUserID: replay.id },
+    })
+    const later = textUser("A new request settles the previous prompt.")
+    yield* storeMessages(session.id, [...prior, replay, checkpoint, later])
+    const loadedHistory = yield* SessionHistory.load(db, session.id, resolved.ref)
+    const request = JSON.stringify(toLLMMessages(loadedHistory, resolved.ref))
+    expect(request).toContain(replay.text)
+    expect(request).not.toContain("<historical-user-evidence>")
+
+    expect(
+      yield* compaction.compact({
+        reason: "auto",
+        context: loaded(session, loadedHistory),
+        estimate: { measured: 8_000, estimated: 0 },
+      }),
+    ).toEqual({ status: "completed" })
+    const compacted = yield* SessionHistory.load(db, session.id, resolved.ref)
+    expect(compacted[0]?.metadata).toMatchObject({
+      historicalUserIDs: [...ids.slice(1), later.id],
+      historicalUserChars: 0,
+    })
   }),
 )
 
