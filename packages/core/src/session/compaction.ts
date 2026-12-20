@@ -30,11 +30,11 @@ import { Token } from "../util/token.js"
 import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
-import type { SessionMessage } from "./message.js"
+import { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
-import { toLLMMessages } from "./runner/to-llm-message.js"
+import { summaryCheckpoint, toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
@@ -232,7 +232,7 @@ export const buildPrompt = (update: boolean, legacy = false) => {
       : []),
     "Newer history always takes precedence over the existing checkpoint. Preserve previous information unless newer history clearly contradicts, supersedes, resolves, or makes it stale. If something is no longer relevant to continuing the work, you may remove it.",
     "Incorporate newer requirements, decisions, progress, and context. Reconcile Work State and Next Move: move completed work out of Active, remove resolved blockers and answered questions, and preserve unresolved or pending work.",
-    "Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, or `<recent-context>` wrapper tags from the previous checkpoint.",
+    "Return only the updated Markdown sections. Do not reproduce the `<conversation-checkpoint>`, `<summary>`, `<historical-user-evidence>`, or `<recent-context>` wrapper tags from the previous checkpoint.",
     ...shared,
   ].join("\n\n")
 }
@@ -312,8 +312,10 @@ export const layer = Layer.effect(
       const selected = model.context === context ? trigger : { ...trigger, context: model.context }
       // The runner opened the manual compaction's message when it delivered the `/compact` item. An automatic one
       // opens here, before any wait, so a background summary still being written shows as a running compaction.
-      if (trigger.reason !== "manual")
-        yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
+      const started =
+        trigger.reason === "manual"
+          ? undefined
+          : yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: context.session.id, reason: "auto" })
       const swapped = held ? yield* usePrecomputed(selected, held, budget, settings) : undefined
       const compaction = swapped
         ? Effect.succeed(swapped)
@@ -322,7 +324,13 @@ export const layer = Layer.effect(
           : summarize(selected, budget, settings.keep)
       return yield* compaction.pipe(
         Effect.matchEffect({
-          onSuccess: (result) => publish(selected, result),
+          onSuccess: (result) =>
+            publish(
+              selected,
+              started
+                ? retainUserContext(trigger, result, SessionMessage.ID.fromEvent(started.id), settings.keep)
+                : result,
+            ),
           onFailure: (failure) => publish(selected, failure),
         }),
       )
@@ -416,7 +424,7 @@ export const layer = Layer.effect(
       if (Exit.isFailure(exit)) return undefined
       // Background calls were billed as they finished; the compaction's message still shows what it cost.
       held.usage.forEach((usage) => addSpent(context.session.id, usage))
-      return { ...exit.value, metadata: { keepID: held.keepID, ...exit.value.metadata } }
+      return withKeepID(exit.value, held.keepID)
     })
 
     const due = (context: SessionContext.Loaded, ceiling: number, estimate?: Estimate) => {
@@ -459,9 +467,18 @@ export const layer = Layer.effect(
       const context = trigger.context
       const messages = background?.messages ?? context.messages
       const split = splitConversation(messages, keep)
-      if (split === undefined) return yield* Effect.fail(NOTHING_TO_COMPACT)
+      // An overflow can arrive on the first request after a checkpoint replayed its pending user.
+      // The serialized request still has that prompt even when history has no other rows to compact.
+      if (
+        split === undefined &&
+        !messages.some(
+          (message) =>
+            message.type === "compaction" && message.status === "completed" && SessionHistory.replayedUser(message),
+        )
+      )
+        return yield* Effect.fail(NOTHING_TO_COMPACT)
       // A background summary covers all of its messages; what follows them is kept when it is swapped in.
-      const keepID = background ? undefined : split.keepID
+      const keepID = background ? undefined : split?.keepID
 
       const previous = previousCompaction(messages)
       const prompt = buildPrompt(previous !== undefined, previous?.summary.includes(LEGACY_HEADING) ?? false)
@@ -527,9 +544,7 @@ export const layer = Layer.effect(
         },
         background,
       )
-      if (!keepID) return result
-      // A compaction hook may choose its own kept range.
-      return { ...result, metadata: { keepID, ...result.metadata } }
+      return keepID ? withKeepID(result, keepID) : result
     })
 
     /**
@@ -710,9 +725,7 @@ export const layer = Layer.effect(
       const summary = previous !== undefined && !SessionHistory.isNativeCompaction(previous) ? previous : undefined
       // TODO: Read the previous summary from the hooked request once it no longer merges summary and recent into one
       // message. Until then it is rebuilt from storage, which drops a compaction hook's edits to that message.
-      const lead = summary
-        ? toLLMMessages([{ ...summary, metadata: { ...summary.metadata, recent: "" } }], context.model.ref)
-        : request.messages.slice(0, end)
+      const evidence = summary ? SessionHistory.userEvidence(summary) : undefined
       const recent = summary ? SessionRecentText.kept(summary) : ""
 
       // A user message and everything after it, up to the next one, is one exchange. Each is rendered at every level
@@ -741,32 +754,39 @@ export const layer = Layer.effect(
       const note = (omitted: number) =>
         omitted ? `[${omitted} older ${omitted === 1 ? "exchange" : "exchanges"} omitted]\n\n` : ""
       const size = (text: string) => (text ? Token.estimate(text) + 1 : 0)
-      // Room for the longest possible note is set aside before choosing what to keep.
-      const room =
-        target -
-        estimateRequest({ system: request.system, tools: [], messages: lead }) -
-        Token.estimate(note(exchanges.length))
-
-      const levels = exchanges.map(() => 0)
-      let total = exchanges.reduce((sum, renders) => sum + size(renders[0]), 0)
-      const newest = exchanges.length - 1
-      for (const level of TRANSCRIPT_LEVELS.slice(1)) {
-        for (let index = 0; index < exchanges.length && total > room; index++) {
-          // The newest exchange is what the summary most needs; it is shortened but never left out.
-          if (index === newest && !exchanges[index][level]) continue
-          total += size(exchanges[index][level]) - size(exchanges[index][levels[index]])
-          levels[index] = level
+      const pack = (lead: readonly Message[]) => {
+        // Room for the longest possible note is set aside before choosing what to keep.
+        const room =
+          target -
+          estimateRequest({ system: request.system, tools: [], messages: lead }) -
+          Token.estimate(note(exchanges.length))
+        const levels = exchanges.map(() => 0)
+        let total = exchanges.reduce((sum, renders) => sum + size(renders[0]), 0)
+        const newest = exchanges.length - 1
+        for (const level of TRANSCRIPT_LEVELS.slice(1)) {
+          for (let index = 0; index < exchanges.length && total > room; index++) {
+            // The newest exchange is what the summary most needs; it is shortened but never left out.
+            if (index === newest && !exchanges[index][level]) continue
+            total += size(exchanges[index][level]) - size(exchanges[index][levels[index]])
+            levels[index] = level
+          }
         }
-      }
-      if (total > room) return undefined
+        if (total > room) return undefined
 
-      // Includes exchanges with no user text, which are already gone at `USER_ONLY`.
-      const omitted = levels.filter((level, index) => !exchanges[index][level]).length
-      const text = exchanges
-        .map((renders, index) => renders[levels[index]])
-        .filter(Boolean)
-        .join("\n\n")
-      return { ...request, tools: [], messages: [...lead, Message.user(note(omitted) + text)] }
+        // Includes exchanges with no user text, which are already gone at `USER_ONLY`.
+        const omitted = levels.filter((level, index) => !exchanges[index][level]).length
+        const text = exchanges
+          .map((renders, index) => renders[levels[index]])
+          .filter(Boolean)
+          .join("\n\n")
+        return { ...request, tools: [], messages: [...lead, Message.user(note(omitted) + text)] }
+      }
+      if (!summary) return pack(request.messages.slice(0, end))
+      // Keep original user evidence when it fits. A real overflow can require giving that space to the newest exchange.
+      return (
+        pack([summaryCheckpoint(summary, "", evidence)]) ??
+        (evidence ? pack([summaryCheckpoint(summary, "")]) : undefined)
+      )
     }
 
     const stream = (
@@ -993,6 +1013,57 @@ const splitConversation = (messages: ReadonlyArray<SessionMessage.Info>, keep: n
   const first = entries[recentStart(entries, keep, previousCompaction(messages))]
   return {
     keepID: first?.message.id,
+  }
+}
+
+// A hook may choose a different kept range. An omitted value leaves the engine's range in place.
+const withKeepID = (result: Result, keepID: SessionMessage.ID): Result =>
+  result.metadata?.keepID === undefined ? { ...result, metadata: { ...result.metadata, keepID } } : result
+
+const retainUserContext = (trigger: Trigger, result: Result, checkpoint: SessionMessage.ID, keep: number): Result => {
+  if (result.native) return result
+  const context = trigger.context
+  const window = inputWindow(context.model.limit)
+  const metadata = { ...result.metadata, handoverContextLimit: window, handoverExportID: checkpoint }
+  if (trigger.reason !== "auto" || window <= 0) return { ...result, metadata }
+  const latestIndex = context.messages.findLastIndex((message) => message.type !== "synthetic")
+  const latest = context.messages[latestIndex]
+  const budget = summaryRoom(context.model.limit, Math.floor(window * RESERVE_SHARE))
+  const start = context.messages.findIndex((message) => message.id === result.metadata?.keepID)
+  const estimate = (from: number, pending?: SessionMessage.User) =>
+    estimateRequest({ ...transcript(context, pending ? [pending] : []), tools: context.tools.definitions }) +
+    Token.estimate(result.text) +
+    256 +
+    (from < 0
+      ? 0
+      : context.messages
+          .slice(from)
+          .reduce(
+            (sum, message) =>
+              sum + (message.id === pending?.id ? 0 : Token.estimate(SessionRecentText.messageToText(message))),
+            0,
+          ))
+  // The proactive threshold can be much lower than the physical window. A fresh prompt can use
+  // that room, but must fit beside the entire kept range because a summary can cover only its prefix.
+  const keptStart = start < 0 ? latestIndex : Math.min(start, latestIndex)
+  const withPending = latest?.type === "user" ? estimate(keptStart, latest) : undefined
+  const pending = withPending !== undefined && withPending <= budget && latest?.type === "user" ? latest : undefined
+  const occupied = pending && withPending !== undefined ? withPending : estimate(start)
+  const limit = SessionRecentText.evidenceLimit(Math.floor(Math.min(keep, Math.max(0, budget - occupied))) * 4)
+  const previous = previousCompaction(context.messages)
+  const ids = [
+    ...new Set([
+      ...SessionRecentText.evidenceIDs(previous?.metadata?.historicalUserIDs),
+      ...context.messages.flatMap((message) => (message.type === "user" && message.text ? [message.id] : [])),
+    ]),
+  ].slice(-SessionRecentText.USER_EVIDENCE_MAX_MESSAGES)
+  return {
+    ...result,
+    metadata: {
+      ...metadata,
+      ...(pending ? { keepID: context.messages[keptStart].id, replayUserID: pending.id } : {}),
+      ...(ids.length > 0 ? { historicalUserIDs: ids, historicalUserChars: limit >= 256 ? limit : 0 } : {}),
+    },
   }
 }
 

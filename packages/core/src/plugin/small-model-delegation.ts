@@ -1,23 +1,18 @@
 import type { Config, Hooks, PluginInput } from "@opencode/plugin"
+import { FSUtil } from "@opencode/util/fs-util"
+import { isAbsolute, parse, resolve } from "path"
 
 export const DEFAULT_SMALL_MODEL_CONTEXT_THRESHOLD = 300000
-export const RESTRICTED_TOOLS = new Set(["grep", "read"])
+const MAX_READ_LINES = 120
+const MAX_SEARCH_MATCHES = 25
 
 export function smallModelDelegationPrompt(limit?: number): string {
   const limitClause = limit ? ` (${limit} tokens)` : ""
   return [
     `CRITICAL CONTEXT LIMIT: Your active model has a small context window${limitClause}.`,
-    "To prevent context overflow and degraded performance, you MUST delegate heavy exploration, multi-file reading, and wide searches to subagents using the subagent tool (agent: 'explore') or task tool (e.g. subagent_type: 'explore').",
-    "Do not read large files or run open-ended searches directly in this main session.",
-    "Always instruct the subagent to return only a concise 3-5 bullet point summary of its findings.",
-  ].join(" ")
-}
-
-export function toolRestrictedMessage(tool: string): string {
-  return [
-    `Context limit protection: Direct "${tool}" is restricted in the main session for this model to conserve context.`,
-    `You MUST call the subagent tool (agent: 'explore') or task tool with subagent_type: 'explore' to search or inspect files.`,
-    `Example: { "agent": "explore", "description": "Search codebase", "prompt": "Find target code and return file:line citations and a short summary." } (or { "subagent_type": "explore", ... })`,
+    "Use only the tools offered in this request.",
+    `Start with a specific file and read up to ${MAX_READ_LINES} lines at a time. Read another page only when needed.`,
+    `Search a specific file or directory and limit the results to ${MAX_SEARCH_MATCHES} matches.`,
   ].join(" ")
 }
 
@@ -32,7 +27,9 @@ export function parseThreshold(envValue?: string, configValue?: unknown): number
   return DEFAULT_SMALL_MODEL_CONTEXT_THRESHOLD
 }
 
-export async function SmallModelDelegationPlugin(_input: PluginInput): Promise<Hooks> {
+export async function SmallModelDelegationPlugin(pluginInput: PluginInput): Promise<Hooks> {
+  const directory = resolve(pluginInput.directory)
+  const windowsDirectory = process.platform === "win32" ? FSUtil.normalizePath(directory).toLowerCase() : undefined
   let configuredThreshold: number | undefined
   const activeSessions = new Set<string>()
 
@@ -76,11 +73,26 @@ export async function SmallModelDelegationPlugin(_input: PluginInput): Promise<H
       activeSessions.add(input.sessionID)
       output.system.push(smallModelDelegationPrompt(contextLimit))
     },
-    "tool.execute.before": async (input) => {
+    "tool.execute.before": async (input, output) => {
       if (!activeSessions.has(input.sessionID)) return
-      if (!RESTRICTED_TOOLS.has(input.tool)) return
+      if (input.tool !== "read" && input.tool !== "grep") return
+      const args: unknown = output.args
+      if (typeof args !== "object" || args === null || Array.isArray(args)) return
+      const params = args as Record<string, unknown>
 
-      throw new Error(toolRestrictedMessage(input.tool))
+      if (input.tool === "read" && typeof params.path !== "string") return
+      if (input.tool === "grep") {
+        if (typeof params.pattern !== "string" || !params.pattern) return
+        if (params.path === undefined || (typeof params.path === "string" && isBroadSearch(params.path))) {
+          throw new Error("Context limit protection: Set path to a specific file or directory before searching.")
+        }
+      }
+
+      const limit = params.limit
+      const cap = input.tool === "read" ? MAX_READ_LINES : MAX_SEARCH_MATCHES
+      if (limit === undefined || (typeof limit === "number" && Number.isInteger(limit) && limit > cap)) {
+        output.args = { ...args, limit: cap }
+      }
     },
     event: async ({ event }) => {
       if (event.type === "session.deleted") {
@@ -88,5 +100,17 @@ export async function SmallModelDelegationPlugin(_input: PluginInput): Promise<H
         if (typeof id === "string") activeSessions.delete(id)
       }
     },
+  }
+
+  function isBroadSearch(searchPath: string) {
+    const normalized = FSUtil.windowsPath(searchPath)
+    const target = resolve(directory, normalized)
+    if (target === directory || target === parse(target).root) return true
+    // An absolute Windows path may spell the workspace through a mapped drive or junction.
+    return (
+      windowsDirectory !== undefined &&
+      isAbsolute(normalized) &&
+      FSUtil.normalizePath(target).toLowerCase() === windowsDirectory
+    )
   }
 }

@@ -1,118 +1,179 @@
-import { describe, expect, test } from "bun:test"
+import { expect, test } from "bun:test"
+import { Bus } from "@opencode/core/bus"
+import { Location } from "@opencode/core/location"
+import { Plugin } from "@opencode/core/plugin"
+import { Session } from "@opencode/core/session"
+import { Agent } from "@opencode/schema/agent"
+import { Model } from "@opencode/schema/model"
+import { AbsolutePath } from "@opencode/schema/schema"
+import { SessionEvent } from "@opencode/schema/session-event"
+import { SessionMessage } from "@opencode/schema/session-message"
+import { Effect, Schedule } from "effect"
+import fs from "node:fs/promises"
+import path from "node:path"
 import {
-  buildHandoverSummary,
-  extractTranscriptTail,
+  HandoverCompactionPlugin,
+  exportCommittedHandover,
   handoverForModel,
-  renderNote,
-  type CompactionMessage,
-  type HandoverFacts,
 } from "../../src/plugin/handover-compaction.js"
+import { git, initRepo } from "../fixture/git"
+import { tmpdir } from "../fixture/tmpdir"
+import { testEffect } from "../lib/effect"
+import { PluginTestLayer } from "./fixture"
 
-const facts: HandoverFacts = {
-  sessionID: "ses_0123456789abcdef0123456789",
-  written: "2026-11-28T10:00:00.000Z",
-  root: "C:/GitHub/repo---task",
-  common: "C:/GitHub/repo/.git",
-  main: "C:/GitHub/repo",
-  branch: "handover-prototype",
-  dirty: 3,
-  remote: "https://github.com/Alter-Igor/repo",
-  ahead: 2,
-  behind: 1,
-  commits: ["abc1234 fix(tui): thing (2 hours ago)"],
-  tail: ["user: finish the plugin", "assistant: writing tests now"],
-}
-
-const message = (role: string, texts: string[]): CompactionMessage => raw(role, texts.map((text) => ({ type: "text", text })))
-
-const raw = (role: string, content: unknown[]): CompactionMessage => ({ role, content }) as unknown as CompactionMessage
-
-describe("handoverForModel", () => {
-  test("env kill switch wins over everything", () => {
-    expect(handoverForModel({ env: { OPENCODE_HANDOVER_COMPACTION: "0" }, options: { enabled: true }, contextLimit: 100_000 })).toBe(false)
-  })
-
-  test("env force wins over a large window", () => {
-    expect(handoverForModel({ env: { OPENCODE_HANDOVER_COMPACTION: "1" }, contextLimit: 1_000_000 })).toBe(true)
-  })
-
-  test("small windows use the default 300k gate", () => {
-    expect(handoverForModel({ env: {}, contextLimit: 200_000 })).toBe(true)
-    expect(handoverForModel({ env: {}, contextLimit: 400_000 })).toBe(false)
-  })
-
-  test("unknown context limits stay on the standard path", () => {
-    expect(handoverForModel({ env: {}, contextLimit: undefined })).toBe(false)
-  })
-
-  test("threshold is configurable via env and options, options win", () => {
-    expect(handoverForModel({ env: { OPENCODE_HANDOVER_THRESHOLD: "100000" }, contextLimit: 200_000 })).toBe(false)
-    expect(handoverForModel({ env: { OPENCODE_HANDOVER_THRESHOLD: "100000" }, options: { threshold: 500_000 }, contextLimit: 200_000 })).toBe(true)
-  })
+test("handover options preserve existing overrides and require a known model limit by default", () => {
+  expect(handoverForModel({ contextLimit: 300_000 })).toBe(true)
+  expect(handoverForModel({ contextLimit: 300_001 })).toBe(false)
+  expect(handoverForModel({})).toBe(false)
+  expect(handoverForModel({ env: { OPENCODE_HANDOVER_COMPACTION: "0" }, options: { enabled: true } })).toBe(false)
+  expect(handoverForModel({ env: { OPENCODE_HANDOVER_COMPACTION: "1" }, contextLimit: 1_000_000 })).toBe(true)
+  expect(handoverForModel({ contextLimit: 110_000, env: { OPENCODE_HANDOVER_THRESHOLD: "100000" } })).toBe(false)
+  expect(handoverForModel({ contextLimit: 110_000, options: { threshold: 120_000 } })).toBe(true)
 })
 
-describe("extractTranscriptTail", () => {
-  test("keeps user and assistant text in order and skips other roles and parts", () => {
-    const tail = extractTranscriptTail([
-      message("system", ["ignored"]),
-      message("user", ["first"]),
-      raw("assistant", [{ type: "tool-call", toolCallId: "1", toolName: "x", input: {} }]),
-      raw("assistant", [{ type: "reasoning", text: "hidden" }]),
-      message("assistant", ["second"]),
-      raw("tool", [{ type: "tool-content", content: "ignored" }]),
-      message("user", [" third ", ""]),
+const checkpoint = (directory: string) => ({
+  location: { directory: AbsolutePath.make(directory) },
+  metadata: { handoverContextLimit: 70_000, handoverExportID: SessionMessage.ID.create() },
+  data: {
+    sessionID: Session.ID.make("ses_0123456789ab-first"),
+    reason: "auto" as const,
+    text: "PRIVATE_TRANSCRIPT_CANARY",
+  },
+})
+
+test("exports a private note for a completed automatic checkpoint from a nested directory", async () => {
+  await using directory = await tmpdir()
+  const repository = path.join(directory.path, "repository")
+  const nested = path.join(repository, "nested")
+  await initRepo(repository)
+  await fs.mkdir(nested)
+  await fs.writeFile(path.join(nested, "changed.txt"), "PRIVATE_GIT_STATUS_CANARY")
+  const event = checkpoint(nested)
+  const input = { event, location: event.location, now: 0 }
+
+  const note = await exportCommittedHandover(input)
+  expect(note).toBeDefined()
+  if (!note) return
+  expect(path.dirname(note)).toBe(path.join(repository, ".handovers"))
+  expect(path.basename(note)).toMatch(/^topic-opencode-[0-9a-f]{64}\.md$/)
+  expect(await fs.readFile(note, "utf8")).toContain("status: open")
+  expect(await fs.readFile(note, "utf8")).toContain("written: 1970-01-01T00:00:00.000Z")
+  expect(await fs.readFile(note, "utf8")).toContain(
+    `Session: ${event.data.sessionID} (checkpoint ${event.metadata.handoverExportID})`,
+  )
+  expect(await fs.readFile(note, "utf8")).toContain("Worktree changes: 1 status entries")
+  expect(await fs.readFile(note, "utf8")).not.toContain("PRIVATE_")
+  expect(await fs.readFile(note, "utf8")).not.toContain("changed.txt")
+  await git(repository, "check-ignore", "--", path.relative(repository, note))
+  expect(await fs.readdir(path.dirname(note))).toEqual([path.basename(note)])
+
+  await fs.writeFile(note, "status: claimed")
+  await exportCommittedHandover({ ...input, now: 1 })
+  expect(await fs.readFile(note, "utf8")).toBe("status: claimed")
+
+  const differentSession = await exportCommittedHandover({
+    ...input,
+    event: { ...event, data: { ...event.data, sessionID: Session.ID.make("ses_0123456789ab-second") } },
+  })
+  expect(differentSession).toBeDefined()
+  expect(differentSession).not.toBe(note)
+  const nextCheckpoint = await exportCommittedHandover({
+    ...input,
+    event: { ...event, metadata: { ...event.metadata, handoverExportID: SessionMessage.ID.create() } },
+  })
+  expect(nextCheckpoint).toBeDefined()
+  expect(nextCheckpoint).not.toBe(note)
+})
+
+test("skips unrelated locations, manual compaction and unknown model limits", async () => {
+  await using directory = await tmpdir()
+  await initRepo(directory.path)
+  const event = checkpoint(directory.path)
+  const input = { event, location: event.location, now: 0 }
+  expect(
+    await exportCommittedHandover({
+      ...input,
+      location: { directory: AbsolutePath.make(path.dirname(directory.path)) },
+    }),
+  ).toBeUndefined()
+  expect(
+    await exportCommittedHandover({ ...input, event: { ...event, data: { ...event.data, reason: "manual" } } }),
+  ).toBeUndefined()
+  expect(await exportCommittedHandover({ ...input, event: { ...event, metadata: undefined } })).toBeUndefined()
+  expect(
+    await exportCommittedHandover({
+      ...input,
+      env: { OPENCODE_HANDOVER_COMPACTION: "1" },
+      event: { ...event, metadata: { handoverContextLimit: 70_000 } },
+    }),
+  ).toBeUndefined()
+  expect(await fs.readdir(directory.path)).toEqual([".git"])
+})
+
+testEffect(PluginTestLayer).live("the activated plugin exports a saved checkpoint and recovers a missed export", () =>
+  Effect.gen(function* () {
+    const bus = yield* Bus.Service
+    const location = yield* Location.Service
+    const plugins = yield* Plugin.Service
+    const sessions = yield* Session.Service
+    yield* Effect.promise(() => initRepo(location.directory))
+    const directory = path.join(location.directory, ".handovers")
+    const ref = Location.Ref.make({ directory: location.directory })
+    const notes = (count: number) =>
+      Effect.promise(() => fs.readdir(directory).catch(() => [])).pipe(
+        Effect.map((entries) => entries.filter((entry) => entry.endsWith(".md"))),
+        Effect.repeat({ schedule: Schedule.spaced("25 millis"), until: (entries) => entries.length >= count }),
+        Effect.timeout("10 seconds"),
+      )
+
+    const recovered = yield* sessions.create({ location: ref })
+    const recoveryStarted = yield* bus.publish(SessionEvent.Compaction.Started, {
+      sessionID: recovered.id,
+      reason: "auto",
+    })
+    const recoveryID = SessionMessage.ID.fromEvent(recoveryStarted.id)
+    yield* bus.publish(
+      SessionEvent.Compaction.Ended,
+      { sessionID: recovered.id, reason: "auto", text: "PRIVATE_RECOVERY_CANARY" },
+      { metadata: { handoverContextLimit: 70_000, handoverExportID: recoveryID } },
+    )
+    expect(yield* Effect.promise(() => fs.readdir(location.directory))).not.toContain(".handovers")
+
+    yield* plugins.activate([{ ...HandoverCompactionPlugin.Plugin, revision: "1" }])
+    yield* plugins.awaitActivation
+    const step = yield* bus.publish(SessionEvent.Step.Started, {
+      sessionID: recovered.id,
+      assistantMessageID: SessionMessage.ID.create(),
+      agent: Agent.ID.make("build"),
+      model: Model.Ref.parse("test/fixture"),
+      started: 0,
+    })
+    expect(step.location).toMatchObject({ directory: location.directory })
+    const recoveredFiles = yield* notes(1)
+    expect(recoveredFiles).toHaveLength(1)
+    const missed = yield* Effect.promise(() => fs.readFile(path.join(directory, recoveredFiles[0]), "utf8"))
+    expect(missed).toContain(`Session: ${recovered.id} (checkpoint ${recoveryID})`)
+    expect(missed).not.toContain("PRIVATE_RECOVERY_CANARY")
+
+    const session = yield* sessions.create({ location: ref })
+    const started = yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: session.id, reason: "auto" })
+    const exportID = SessionMessage.ID.fromEvent(started.id)
+    expect(yield* Effect.promise(() => fs.readdir(directory))).toEqual(recoveredFiles)
+    const event = yield* bus.publish(
+      SessionEvent.Compaction.Ended,
+      { sessionID: session.id, reason: "auto", text: "PRIVATE_SUMMARY_CANARY" },
+      { metadata: { handoverContextLimit: 70_000, handoverExportID: exportID } },
+    )
+    expect(event.location).toMatchObject({ directory: location.directory })
+    expect(yield* sessions.context(session.id)).toMatchObject([
+      { id: exportID, type: "compaction", status: "completed", summary: "PRIVATE_SUMMARY_CANARY" },
     ])
-    expect(tail).toEqual(["user: first", "assistant: second", "user: third"])
-  })
-
-  test("caps the number of blocks at the tail", () => {
-    const messages = Array.from({ length: 20 }, (_, index) => message("user", [`block ${index}`]))
-    const tail = extractTranscriptTail(messages)
-    expect(tail).toHaveLength(8)
-    expect(tail[0]).toBe("user: block 12")
-    expect(tail[7]).toBe("user: block 19")
-  })
-
-  test("truncates long blocks", () => {
-    const tail = extractTranscriptTail([message("user", ["x".repeat(1000)])])
-    expect(tail[0].length).toBeLessThanOrEqual("user: ".length + 480)
-    expect(tail[0].endsWith("[truncated]")).toBe(true)
-  })
-})
-
-describe("renderNote", () => {
-  test("follows the MAI-001-60 note shape", () => {
-    const note = renderNote(facts)
-    expect(note).toContain("kind: topic")
-    expect(note).toContain("worktree: none")
-    expect(note).toContain("status: open")
-    expect(note).toContain(`written: ${facts.written}`)
-    for (const section of ["## Where it stopped", "## Next, in order", "## Needs the owner", "## Traps"]) {
-      expect(note).toContain(section)
-    }
-    expect(note).toContain("Uncommitted files: 3")
-    expect(note).toContain("Ahead/behind upstream: 2/1")
-    expect(note).toContain("> user: finish the plugin")
-    // MAI-001-60: no `#` comment after a frontmatter value.
-    expect(note.split("\n").find((line) => line.startsWith("written:"))).toBe(`written: ${facts.written}`)
-  })
-})
-
-describe("buildHandoverSummary", () => {
-  test("carries the pointer, git state, tail and continue rules", () => {
-    const summary = buildHandoverSummary(facts, "C:/GitHub/repo/.handovers/opencode-ses_0123456789abcdef.md")
-    expect(summary).toContain("<handover-checkpoint>")
-    expect(summary).toContain("Note: C:/GitHub/repo/.handovers/opencode-ses_0123456789abcdef.md")
-    expect(summary).toContain("branch handover-prototype")
-    expect(summary).toContain("3 uncommitted file(s)")
-    expect(summary).toContain("MAI-001-60")
-    expect(summary).toContain("user: finish the plugin")
-    expect(summary).toContain("trust git over this checkpoint")
-    expect(summary.length).toBeLessThanOrEqual(8000)
-  })
-
-  test("unknown upstream is reported as unknown", () => {
-    const summary = buildHandoverSummary({ ...facts, ahead: undefined, behind: undefined }, "note.md")
-    expect(summary).toContain("ahead/behind upstream: unknown")
-  })
-})
+    const files = yield* notes(2)
+    expect(files).toHaveLength(2)
+    const file = files.find((entry) => !recoveredFiles.includes(entry))
+    if (!file) throw new Error("Live handover note was not written")
+    const content = yield* Effect.promise(() => fs.readFile(path.join(directory, file), "utf8"))
+    expect(content).toContain(`Session: ${session.id} (checkpoint ${exportID})`)
+    expect(content).not.toContain("PRIVATE_SUMMARY_CANARY")
+  }),
+)

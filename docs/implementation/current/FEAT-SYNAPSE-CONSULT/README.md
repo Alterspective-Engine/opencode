@@ -15,7 +15,9 @@ A small agent asks **one abstract, de-identified question** to a stronger Synaps
 
 ### Feature: handover compaction
 
-On small-context models (≤300k tokens), compaction replaces the generic summary with a structured `<handover-checkpoint>` and writes a MAI-001-60 handover note to `.handovers/`, so the model resumes cleanly after context loss.
+Automatic compaction uses OpenCode's standard summary and recent-history retention. When a newly delivered prompt is still awaiting a reply and fits the active model after compaction, OpenCode sends it as a separate user message. On small-context models (up to 300,000 tokens by default), the fork exports a private MAI-001-60 note to `.handovers/` after the checkpoint is saved. The note points to the saved session and checkout.
+
+Set `OPENCODE_HANDOVER_COMPACTION=0` to disable note export. `OPENCODE_HANDOVER_THRESHOLD` overrides the model context threshold. The saved session can continue if note export fails.
 
 ## Files (merged in PR #299)
 
@@ -27,10 +29,10 @@ On small-context models (≤300k tokens), compaction replaces the generic summar
 | `packages/core/src/plugin/synapse.ts` | Tool registration (conditional on active), model catalog capture, budget, ESCALATION diagnostics |
 | `packages/tui/src/util/permission.ts` | TUI renders `metadata.question` verbatim at approval prompt |
 | `packages/app/src/session/requests/session-permission-dock.tsx` | Web/desktop dock renders `metadata.question` verbatim |
-| `packages/core/src/plugin/handover-compaction.ts` | Compaction replacement plugin |
+| `packages/core/src/plugin/handover-compaction.ts` | Private handover export for completed automatic checkpoints |
 | `packages/core/test/plugin/synapse-consult.test.ts` | 30 consult tests |
 | `packages/core/test/plugin/synapse-consult-guard.test.ts` | 5 guard tests |
-| `packages/core/test/plugin/handover-compaction.test.ts` | 11 compaction tests |
+| `packages/core/test/plugin/handover-compaction.test.ts` | Handover policy, Git placement, and repeat export tests |
 
 ## Security contract
 

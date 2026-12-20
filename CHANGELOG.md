@@ -2,6 +2,11 @@
 
 Release notes for OpenCode V2, newest first.
 
+## OpenCode Alt development
+
+- Keep an unanswered user prompt active across automatic compaction when it fits the model. Preserve bounded original wording for historical recall and export a private handover after the checkpoint is saved. ([#315](https://github.com/Alter-Igor/opencode/issues/315), [#320](https://github.com/Alter-Igor/opencode/issues/320))
+- Allow bounded file reads and scoped searches in small-context sessions without suggesting unavailable tools. ([#314](https://github.com/Alter-Igor/opencode/issues/314))
+
 ## v2.2.5 — 2026-10-30
 
 ### Highlights

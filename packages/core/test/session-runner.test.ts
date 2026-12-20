@@ -3432,7 +3432,7 @@ describe("SessionRunnerLLM", () => {
     })
   })
 
-  scenario("automatically compacts into a completed summary and retained recent turn", function* (s) {
+  scenario("automatically compacts into a summary and replays the active request", function* (s) {
     const store = yield* SessionStore.Service
     yield* s.llm.push(TestLLM.textWithUsage("Earlier answer", "text-first", 3_950))
     yield* s.runPrompt("Earlier question ".repeat(180))
@@ -3448,16 +3448,18 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests).toHaveLength(2)
     expect(JSON.stringify(s.requests[0].messages)).toContain("Recent exact request ".repeat(180))
     expect(userTexts(s.requests[0]).at(-1)).toContain("## Objective")
-    expect(userTexts(s.requests[1])).toHaveLength(1)
-    expect(userTexts(s.requests[1])[0]).toContain("<summary>\n## Objective\n- Preserve the task\n</summary>")
-    expect(userTexts(s.requests[1])[0]).toContain(`[User]: ${"Recent exact request ".repeat(180)}`)
+    const continued = userTexts(s.requests[1])
+    expect(continued).toHaveLength(2)
+    expect(continued[0]).toContain("<summary>\n## Objective\n- Preserve the task\n</summary>")
+    expect(continued[0]).not.toContain("Recent exact request")
+    expect(continued[1]).toBe("Recent exact request ".repeat(180))
 
     const context = yield* store.context(sessionID)
     expect(context.map((message) => message.type)).toEqual(["compaction", "assistant"])
     expect(context[0]).toMatchObject({
       type: "compaction",
       summary: "## Objective\n- Preserve the task",
-      metadata: { recent: `[User]: ${"Recent exact request ".repeat(180)}` },
+      metadata: { recent: "" },
     })
     // Only a reference to the kept messages is stored; history rebuilds their text.
     const db = (yield* Database.Service).db
@@ -3474,7 +3476,9 @@ describe("SessionRunnerLLM", () => {
       .orderBy(desc(SessionMessageTable.seq))
       .get()
       .pipe(Effect.orDie)
-    expect(stored?.data).toMatchObject({ metadata: { keepID: kept?.id } })
+    expect(stored?.data).toMatchObject({
+      metadata: { keepID: kept?.id, replayUserID: kept?.id, handoverExportID: context[0].id },
+    })
     expect(stored?.data).not.toHaveProperty("recent")
 
     s.requests.length = 0
@@ -3489,10 +3493,12 @@ describe("SessionRunnerLLM", () => {
     expect(userTexts(s.requests[0])[0]).toContain("<summary>\n## Objective\n- Preserve the task\n</summary>")
     expect(userTexts(s.requests[0])[0]).toContain("Recent exact request")
     expect(userTexts(s.requests[0]).at(-1)).toBe(SessionCompaction.buildPrompt(true))
+    expect(userTexts(s.requests[1])).toHaveLength(2)
+    expect(userTexts(s.requests[1]).at(-1)).toBe("Newest exact request ".repeat(180))
     expect((yield* store.context(sessionID))[0]).toMatchObject({
       type: "compaction",
       summary: "## Objective\n- Preserve the updated task",
-      metadata: { recent: `[User]: ${"Newest exact request ".repeat(180)}` },
+      metadata: { recent: "" },
     })
   })
 
