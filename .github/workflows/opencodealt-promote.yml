@@ -1,33 +1,45 @@
 name: opencodealt-promote
-
-# Fork-only (#97): once a day, promote a soaked opencodealt edge release to stable.
-# Rule and manual override: see .github/scripts/opencodealt-promote.sh.
-# To stop promotions, open an issue with the label `release-hold`; close it to resume.
+run-name: Stable ${{ inputs.operation }} ${{ inputs.tag }} at ${{ inputs.sha }}
 
 on:
-  schedule:
-    - cron: "17 21 * * *" # 07:17 AEST / 08:17 AEDT
   workflow_dispatch:
     inputs:
       tag:
-        description: "Promote this tag now (skips soak and hold). An older tag rolls stable back."
-        required: false
-        default: ""
+        description: Exact opencodealt release tag
+        required: true
+        type: string
+      sha:
+        description: Full commit SHA at the release tag
+        required: true
+        type: string
+      operation:
+        description: Change to the stable channel
+        type: choice
+        default: promote
+        options: [promote, rollback]
       dry_run:
-        description: "Report what would happen, change nothing"
+        description: Check the requested release without changing stable
         type: boolean
-        default: false
+        default: true
 
 permissions:
-  contents: write
+  actions: read
+  contents: read
   issues: read
 
 concurrency:
   group: opencodealt-promote
   cancel-in-progress: false
 
+env:
+  REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag }}
+  EXPECTED_SHA: ${{ inputs.sha }}
+  OPERATION: ${{ inputs.operation }}
+
 jobs:
-  promote:
+  preview:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && github.repository == 'Alter-Igor/opencode'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -35,12 +47,26 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
-
-      - name: Promote
+      - name: Check stable release target
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SOAK_DAYS: "3"
-          TAG: ${{ inputs.tag }}
-          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          DRY_RUN: "1"
+        run: bash .github/scripts/opencodealt-promote.sh
+
+  promote:
+    needs: preview
+    if: ${{ !inputs.dry_run }}
+    environment: opencodealt-stable
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Apply approved stable release change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE_TOKEN: ${{ secrets.OPENCODEALT_STABLE_RELEASE_TOKEN }}
+          DRY_RUN: "0"
         run: bash .github/scripts/opencodealt-promote.sh
