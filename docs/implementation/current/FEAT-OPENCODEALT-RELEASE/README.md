@@ -50,7 +50,7 @@ Run `bash .github/scripts/opencodealt-promote.test.sh` to exercise the release c
 
 ## How to release by hand
 
-Code merges publish edge releases automatically. To build a specific commit for edge, run `opencodealt-release` on `dev` with `ref`. The workflow resolves the source ref once and uses that commit for both builds and the release tag. Source and build jobs have read-only repository access. Only the `dev` workflow in `Alter-Igor/opencode` can publish, in a separate job that uploads the packaged files without running build code.
+Code merges publish edge releases automatically. To build a specific commit for edge, run `opencodealt-release` on `dev` with `ref`. The workflow resolves the source ref once and uses that commit for both builds and the release tag. Source and build jobs have read-only repository access. Only the `dev` workflow in `Alterspective-Engine/opencode` can publish Edge, in a separate job that uploads the packaged files without running build code.
 
 ## Evidence (2026-10-04, local, before the PR)
 
