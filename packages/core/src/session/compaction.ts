@@ -27,6 +27,7 @@ import { Instructions } from "../instructions/index.js"
 import { Model } from "../model.js"
 import { State } from "../state.js"
 import { Token } from "../util/token.js"
+import { calculateCeiling, inputWindow, RESERVE_SHARE, summaryRoom } from "./compaction-window.js"
 import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
@@ -58,7 +59,7 @@ export type Estimate = { readonly measured: number; readonly estimated: number }
 
 export type Trigger =
   /** `overflow`: the provider just rejected this context as too long. `estimate` is `estimatePrompt(context)`. */
-  | { readonly reason: "auto" | "overflow"; readonly context: SessionContext.Loaded; readonly estimate?: Estimate }
+  | { readonly reason: "auto" | "overflow"; readonly context: SessionContext.Loaded; readonly estimate?: Estimate; readonly defer?: Effect.Effect<boolean> }
   /** `inputID` is the `/compact` inbox item, whose message shows the outcome. */
   | { readonly reason: "manual"; readonly context: SessionContext.Loaded; readonly inputID: SessionMessage.ID }
 
@@ -125,14 +126,6 @@ type Precomputed = {
 const NOTHING_TO_COMPACT: Failure = { error: { type: "compaction.unavailable", message: "Nothing to compact yet" } }
 /** After each "too long" rejection, the next attempt aims at this share of the first rejected request's size. */
 const SHRINK_STEPS = [0.85, 0.7, 0.5, 0.35]
-// The least of the window kept free for the last reply before compaction and for the summary itself.
-const RESERVE_MIN = 16_000
-/**
- * Share of the window kept free before automatic compaction. Above `RESERVE_MIN`, the margin between it and
- * `summaryRoom` absorbs a large step past the trigger, so the whole conversation still goes out unchanged and reuses
- * the cache. Single steps grew by up to ~22k tokens at p99 in real sessions.
- */
-const RESERVE_SHARE = 0.15
 /** A common window size, assumed for the compaction request when the model's window is unknown. */
 const UNKNOWN_WINDOW = 200_000
 /** A summary gets at least this much output, or the room left if less, even when the estimate margin leaves less. */
@@ -299,6 +292,8 @@ export const layer = Layer.effect(
         !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
       )
         return { status: "skipped" }
+      // Ask only after the normal automatic threshold. Manual and actual overflow always win.
+      if (trigger.reason === "auto" && trigger.defer && (yield* trigger.defer)) return { status: "skipped" }
       const held = precomputed.get(context.session.id)
       precomputed.delete(context.session.id)
       const native = context.model.compaction?.type === "native"
@@ -1197,36 +1192,6 @@ export const estimatePrompt = (context: SessionContext.Loaded): Estimate => {
     estimated: unmeasured.reduce((sum, message) => sum + estimateMessage(message), 0),
   }
 }
-
-/**
- * The largest request the model takes while leaving room for its reply: `RESERVE_SHARE` of the window, or
- * `RESERVE_MIN` when that is more. A summary request that must be shrunk is aimed at the same size. A window too small
- * to give up `RESERVE_MIN` keeps `RESERVE_SHARE`.
- */
-const calculateCeiling = (limit: SessionContext.Loaded["model"]["limit"], buffer: Settings["buffer"]) => {
-  // With no window at all, only a provider rejection can limit the request.
-  const window = inputWindow(limit)
-  if (window <= 0) return Number.POSITIVE_INFINITY
-  const tokens = typeof buffer === "string" ? Math.round((window * Number.parseFloat(buffer)) / 100) : buffer
-  // A buffer that leaves no room, such as one set for a larger model, is ignored.
-  if (tokens !== undefined && tokens < window) return window - tokens
-  return window - Math.max(Math.floor(window * RESERVE_SHARE), window >= 2 * RESERVE_MIN ? RESERVE_MIN : 0)
-}
-
-/**
- * The largest summary request that leaves `RESERVE_MIN` of the window for the summary, or less when the request
- * cannot generate that much. Zero for an unknown window.
- */
-const summaryRoom = (limit: SessionContext.Loaded["model"]["limit"], output = RESERVE_MIN) =>
-  Math.max(0, inputWindow(limit) - Math.min(RESERVE_MIN, output))
-
-/**
- * The largest prompt the model takes, or 0 when unknown. Unknown limits are reported as 0, and an unknown input limit
- * falls back to the context window. The context window also holds the reply, so an input limit above it, as some
- * catalogs and config overrides report, cannot be used in full.
- */
-const inputWindow = (limit: SessionContext.Loaded["model"]["limit"]) =>
-  limit.input && limit.context ? Math.min(limit.input, limit.context) : limit.input || limit.context
 
 /**
  * Another provider's count may describe a native window this model cannot replay. History then holds the original

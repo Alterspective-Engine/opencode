@@ -1,6 +1,6 @@
 export * as SessionRunnerLLM from "./llm.js"
 
-import { Message } from "@opencode/ai/effect"
+import { settleStaleCompactions, settleStaleToolCalls } from "./stale.js"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
 import { Database } from "../../database/database.js"
@@ -14,7 +14,7 @@ import { SessionInbox } from "../inbox.js"
 import { SessionBackground } from "../background.js"
 import { Job } from "../../job.js"
 import { SessionHistory } from "../history.js"
-import { SessionModelRequest } from "../model-request.js"
+import { planPrimary } from "./plan-primary.js"
 import { SessionModelTransport } from "../model-transport.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
@@ -34,7 +34,6 @@ import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { TOOL_CALL_MARKUP_REPAIR_PROMPT, takePendingMarkupRepair } from "../../plugin/synapse.js"
-import { MAX_STEPS_PROMPT } from "./max-steps.js"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
   "The previous response was interrupted. Continue from where you left off without repeating completed content."
@@ -78,8 +77,8 @@ const layer = Layer.effect(
         if (promotable === "steer" && pending.delivery === "queue" && !control) return DrainResult.Complete()
       }
       yield* plugins.awaitActivation
-      yield* settleStaleCompactions(sessionID)
-      yield* settleStaleToolCalls(sessionID)
+      yield* settleStaleCompactions(db, bus, sessionID)
+      yield* settleStaleToolCalls(db, bus, sessionID)
 
       const advanceToStep = Effect.fn("SessionRunner.advanceToStep")(() =>
         Effect.uninterruptibleMask((restore) =>
@@ -243,48 +242,13 @@ const layer = Layer.effect(
         // Reuse boundary preparation once; retries refresh context without delivering more input.
         const loaded = initial ?? (yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load)))
         initial = undefined
-        const estimate = SessionCompaction.estimatePrompt(loaded)
-        const compacted = yield* compaction.compact({ reason: "auto", context: loaded, estimate })
-        if (compacted.status === "failed") return yield* new StepFailedError({ error: compacted.error })
-        if (compacted.status === "completed") {
+        const plan = yield* planPrimary(loaded, step, context.request, compaction, recoverOverflow)
+        if (plan.status === "failed") return yield* new StepFailedError({ error: plan.error })
+        if (plan.status === "completed") {
           assistantMessageID = SessionMessage.ID.create()
           continue
         }
-        yield* compaction.precompute(Effect.succeed(loaded), estimate)
-        const stepLimitReached = loaded.agent.info.steps !== undefined && step >= loaded.agent.info.steps
-        const transcript = SessionModelRequest.baseTranscript({
-          agent: loaded.agent.info,
-          model: loaded.model,
-          tools: loaded.tools,
-          initial: loaded.initial,
-          messages: loaded.messages,
-        })
-        const prepared = yield* context.request
-          .primary({
-            session: loaded.session,
-            agent: loaded.agent.id,
-            model: loaded.model,
-            tools: loaded.tools,
-            system: transcript.system,
-            messages: stepLimitReached
-              ? [...transcript.messages, Message.assistant(MAX_STEPS_PROMPT)]
-              : transcript.messages,
-            // Keep tool definitions on the final Step to preserve the provider's cached prefix.
-            toolChoice: stepLimitReached ? "none" : undefined,
-            webSocket: "session",
-            inputTokens: estimate,
-          })
-          .pipe(
-            // The hook event holds every message from before images are bounded, screenshots included, and is a separate
-            // copy once a plugin hook has rewritten it. The step and its tool callbacks live as long as the slowest tool,
-            // so they keep only what they use.
-            Effect.map((prepared) => ({
-              request: prepared.request,
-              options: prepared.options,
-              retry: prepared.retry,
-              executeTool: prepared.executeTool,
-            })),
-          )
+        const { estimate, prepared, stepLimitReached } = plan
         const outcome = yield* steps.attempt({
           isLocationClosed: lifecycle.isClosed,
           sessionID,
@@ -399,61 +363,6 @@ const layer = Layer.effect(
           }),
         })
         if (completed !== undefined) return completed
-      }
-    })
-
-    const settleStaleCompactions = Effect.fn("SessionRunner.settleStaleCompactions")(function* (
-      sessionID: SessionSchema.ID,
-    ) {
-      // A process death skips compaction finalizers. Include orphans behind a
-      // completed checkpoint, and settle newest first to match event projection.
-      const rows = yield* db
-        .select()
-        .from(SessionMessageTable)
-        .where(
-          and(
-            eq(SessionMessageTable.session_id, sessionID),
-            eq(SessionMessageTable.type, "compaction"),
-            sql`json_extract(${SessionMessageTable.data}, '$.status') = 'running'`,
-          ),
-        )
-        .orderBy(desc(SessionMessageTable.seq))
-        .all()
-        .pipe(Effect.orDie)
-      for (const row of rows) {
-        const message = yield* SessionHistory.decodeMessageRow(row)
-        if (message.type !== "compaction") continue
-        yield* bus.publish(SessionEvent.Compaction.Failed, {
-          sessionID,
-          reason: message.reason,
-          inputID: message.id,
-          error: { type: "compaction.interrupted", message: "Compaction was interrupted" },
-        })
-      }
-    })
-
-    const settleStaleToolCalls = Effect.fn("SessionRunner.settleStaleToolCalls")(function* (
-      sessionID: SessionSchema.ID,
-    ) {
-      for (const message of yield* SessionHistory.incompleteAssistants(db, sessionID)) {
-        if (message.type !== "assistant") continue
-        for (const tool of message.content) {
-          if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
-          const metadata = tool.state.status === "running" ? tool.state.metadata : undefined
-          const childID =
-            tool.name === "subagent" && typeof metadata?.sessionID === "string" ? metadata.sessionID : undefined
-          yield* bus.publish(SessionEvent.Tool.Failed, {
-            sessionID,
-            assistantMessageID: message.id,
-            id: tool.id,
-            error: {
-              type: "aborted",
-              message: `Tool execution interrupted: ${tool.name}${childID ? ` (sessionID: ${childID})` : ""}`,
-            },
-            ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
-            executed: tool.executed === true,
-          })
-        }
       }
     })
 
