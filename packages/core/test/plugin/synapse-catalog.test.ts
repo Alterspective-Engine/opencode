@@ -1,0 +1,105 @@
+import { describe, expect, test } from "bun:test"
+import { SynapseCatalog } from "../../src/plugin/synapse-catalog"
+
+const defaults = { url: "https://example.invalid/v1", privacy: "local-only", userAgent: "fixture" }
+const auth = { token: "test", expired: false }
+const item = { id: "a", capabilities: { tools: true, ops: ["chat"] }, residency: "onprem", routable: true }
+const live = (id = "a") => Response.json({ data: [{ ...item, id }] })
+
+describe("Synapse refresh", () => {
+  test("one read for simultaneous windows, only eligible on-prem rows, no reload for unchanged lists", async () => {
+    let count = 0
+    const catalog = new SynapseCatalog({
+      ...defaults,
+      fetch: async (_, init) => {
+        expect(new Headers(init.headers).get("x-privacy-tier")).toBe("local-only")
+        count++
+        return Response.json({
+          data: [
+            item,
+            { ...item, id: "b", routable: false },
+            { ...item, id: "c", residency: "cloud" },
+            { ...item, id: "d", capabilities: { tools: false } },
+          ],
+        })
+      },
+    })
+    await Promise.all([catalog.refresh(auth), catalog.refresh(auth)])
+    expect(count).toBe(1)
+    expect(catalog.entries.a).toBeDefined()
+    for (const id of ["b", "c", "d"]) expect(catalog.entries[id]).toBeUndefined()
+    expect(await catalog.refresh(auth)).toBe(false)
+  })
+  test("bounded backoff, expired login, last good cache, recovery and withdrawal", async () => {
+    let reply = live()
+    const catalog = new SynapseCatalog({ ...defaults, interval: "1", fetch: async () => reply })
+    await catalog.refresh(auth)
+    expect(catalog.delay()).toBe(30_000)
+    reply = new Response(null, { status: 503 })
+    await catalog.refresh(auth)
+    expect(catalog.status).toBe("offline")
+    expect(catalog.delay()).toBe(60_000)
+    await catalog.refresh({ ...auth, expired: true })
+    expect(catalog.status).toBe("sign-in")
+    expect(catalog.entries.a).toBeDefined()
+    reply = live("b")
+    await catalog.refresh(auth)
+    expect(catalog.status).toBe("live")
+    expect(catalog.entries.a).toBeUndefined()
+    expect(catalog.entries.b).toBeDefined()
+    expect(catalog.delay()).toBe(30_000)
+  })
+  test("a slow reply from another credential cannot overwrite the active list", async () => {
+    const late = Promise.withResolvers<Response>()
+    const catalog = new SynapseCatalog({
+      ...defaults,
+      interval: "0",
+      fetch: async (_, init) =>
+        new Headers(init.headers).get("authorization") === "Bearer test" ? late.promise : live("other"),
+    })
+    const pending = catalog.refresh(auth)
+    await catalog.refresh({ token: "other", expired: false })
+    late.resolve(live())
+    await pending
+    expect(catalog.entries.other).toBeDefined()
+    expect(catalog.entries.a).toBeUndefined()
+    expect(catalog.delay()).toBe(0)
+  })
+})
+
+test("status changes publish even when a cached list and its replacement are identical", async () => {
+  let status = 200
+  const catalog = new SynapseCatalog({
+    ...defaults,
+    fetch: async () => (status === 200 ? live() : new Response(null, { status })),
+  })
+  await catalog.refresh(auth)
+  expect(catalog.providerName()).toBe("Alterspective Synapse")
+  status = 503
+  expect(await catalog.refresh(auth)).toBe(true)
+  expect(catalog.providerName()).toContain("offline")
+  expect(await catalog.refresh(auth)).toBe(false)
+  status = 401
+  expect(await catalog.refresh(auth)).toBe(true)
+  expect(catalog.providerName()).toContain("sign in")
+  expect(catalog.entries.a).toBeDefined()
+  status = 200
+  expect(await catalog.refresh(auth)).toBe(true)
+  expect(catalog.providerName()).toBe("Alterspective Synapse")
+  expect(await catalog.refresh(auth)).toBe(false)
+})
+
+test("a credential switch drops visible and pending account-specific entries immediately", async () => {
+  const pending = Promise.withResolvers<Response>()
+  let calls = 0
+  const catalog = new SynapseCatalog({ ...defaults, fetch: async () => (++calls === 1 ? live() : pending.promise) })
+  await catalog.refresh(auth)
+  expect(catalog.entries.a).toBeDefined()
+  const old = catalog.refresh(auth)
+  catalog.disconnect()
+  expect(catalog.entries.a).toBeUndefined()
+  expect(catalog.entries.auto).toBeDefined()
+  pending.resolve(live("stale"))
+  await old
+  expect(catalog.entries.stale).toBeUndefined()
+})

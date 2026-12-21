@@ -1,0 +1,170 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "flash-1",
+      "object": "model",
+      "created": 0,
+      "owned_by": "test",
+      "instances": [
+        "fixture"
+      ],
+      "capabilities": {
+        "ops": [
+          "chat"
+        ],
+        "tools": true,
+        "forcedToolChoice": true,
+        "jsonMode": false,
+        "reasoning": "none"
+      },
+      "loaded": true,
+      "routable": true,
+      "residency": "onprem",
+      "jurisdiction": "AU",
+      "contextWindow": 64000,
+      "maxOutput": 4096,
+      "pricePerMTokensUsd": 1,
+      "priceOutPerMTokensUsd": 2,
+      "lifecycle": {
+        "state": "superseded",
+        "supersededBy": "flash-2"
+      }
+    },
+    {
+      "id": "flash-2",
+      "object": "model",
+      "created": 0,
+      "owned_by": "test",
+      "instances": [
+        "fixture"
+      ],
+      "capabilities": {
+        "ops": [
+          "chat"
+        ],
+        "tools": true,
+        "forcedToolChoice": true,
+        "jsonMode": false,
+        "reasoning": "none"
+      },
+      "loaded": true,
+      "routable": true,
+      "residency": "onprem",
+      "jurisdiction": "AU",
+      "contextWindow": 64000,
+      "maxOutput": 4096,
+      "pricePerMTokensUsd": 1,
+      "priceOutPerMTokensUsd": 2
+    },
+    {
+      "id": "budget-1",
+      "object": "model",
+      "created": 0,
+      "owned_by": "test",
+      "instances": [
+        "fixture"
+      ],
+      "capabilities": {
+        "ops": [
+          "chat"
+        ],
+        "tools": true,
+        "forcedToolChoice": true,
+        "jsonMode": false,
+        "reasoning": "none"
+      },
+      "loaded": true,
+      "routable": true,
+      "residency": "onprem",
+      "jurisdiction": "AU",
+      "contextWindow": 64000,
+      "maxOutput": 4096,
+      "pricePerMTokensUsd": 1,
+      "priceOutPerMTokensUsd": 2,
+      "lifecycle": {
+        "state": "superseded",
+        "supersededBy": "flagship-2"
+      }
+    },
+    {
+      "id": "flagship-2",
+      "object": "model",
+      "created": 0,
+      "owned_by": "test",
+      "instances": [
+        "fixture"
+      ],
+      "capabilities": {
+        "ops": [
+          "chat"
+        ],
+        "tools": true,
+        "forcedToolChoice": true,
+        "jsonMode": false,
+        "reasoning": "none"
+      },
+      "loaded": true,
+      "routable": true,
+      "residency": "onprem",
+      "jurisdiction": "AU",
+      "contextWindow": 64000,
+      "maxOutput": 4096,
+      "pricePerMTokensUsd": 3,
+      "priceOutPerMTokensUsd": 2
+    },
+    {
+      "id": "offline",
+      "object": "model",
+      "created": 0,
+      "owned_by": "test",
+      "instances": [
+        "fixture"
+      ],
+      "capabilities": {
+        "ops": [
+          "chat"
+        ],
+        "tools": true,
+        "forcedToolChoice": true,
+        "jsonMode": false,
+        "reasoning": "none"
+      },
+      "loaded": false,
+      "routable": false,
+      "routableReason": "registry_not_eligible",
+      "residency": "onprem",
+      "jurisdiction": "AU",
+      "contextWindow": 64000,
+      "maxOutput": 4096,
+      "pricePerMTokensUsd": 1,
+      "priceOutPerMTokensUsd": 2
+    }
+  ],
+  "upgrades": {
+    "revision": "example-1",
+    "successors": [
+      {
+        "from": "flash-1",
+        "to": "flash-2",
+        "kind": "compatible",
+        "cost": "same",
+        "fromTier": "flash",
+        "toTier": "flash",
+        "effectiveAt": "2026-12-20T00:00:00Z",
+        "expiresAt": "2027-01-01T00:00:00Z",
+        "family": "flash-latest"
+      },
+      {
+        "from": "budget-1",
+        "to": "flagship-2",
+        "kind": "alternative",
+        "cost": "higher",
+        "fromTier": "flash",
+        "toTier": "flagship",
+        "effectiveAt": "2026-12-20T00:00:00Z",
+        "expiresAt": "2027-01-01T00:00:00Z"
+      }
+    ]
+  }
+}

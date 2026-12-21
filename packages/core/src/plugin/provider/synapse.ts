@@ -1,3 +1,4 @@
+import { SynapseCatalog } from "../synapse-catalog.js"
 import type { IntegrationOAuthMethodRegistration } from "@opencode/plugin/effect/integration"
 import { define } from "@opencode/plugin/effect/plugin"
 import { Effect, Option, Stream } from "effect"
@@ -11,20 +12,15 @@ import type { PluginInternal } from "../internal.js"
 import { isDeviceClient, revokeKeystoneToken } from "../keystone-device.js"
 import {
   SYNAPSE_AUTO_MODEL,
-  SYNAPSE_FALLBACK_MODELS,
   SYNAPSE_PROVIDER_ID,
-  defaultAutoModel,
   fileSynapseModelsCache,
   isSynapseRefreshSuccessor,
-  loadSynapseModels,
   readStoredSynapseCredential,
   writeAuthJsonEntry,
-  type SynapseModelEntry,
   type SynapseStoredCredential,
 } from "../synapse-models.js"
 import {
   SYNAPSE_DEFAULT_INFERENCE_URL,
-  applyPrivacyTierHeader,
   forcedPrivacyTier,
   synapseModelsToken,
 } from "../synapse.js"
@@ -240,55 +236,38 @@ export const SynapseProviderPlugin = define({
       return yield* Effect.promise(() => readStoredSynapseCredential().catch(() => undefined))
     })
 
-    const state: {
-      apiKey: string
-      entries: Record<string, SynapseModelEntry>
-    } = {
-      apiKey: "synapse-local",
-      entries: {
-        [SYNAPSE_AUTO_MODEL]: defaultAutoModel(),
-        ...SYNAPSE_FALLBACK_MODELS,
-      },
-    }
+    const catalog = new SynapseCatalog({
+      url: baseURL,
+      userAgent: `opencode/${InstallationVersion}`,
+      privacy: privacyTier,
+      interval: process.env.OPENCODE_SYNAPSE_CATALOG_INTERVAL_SECONDS,
+      cache: fileSynapseModelsCache(),
+    })
+    const state: { apiKey: string; stored?: SynapseStoredCredential; envKey?: string } = { apiKey: "synapse-local" }
 
     const refreshApiKey = Effect.gen(function* () {
       const stored = yield* readActiveCredential
       const envKey = process.env.SYNAPSE_API_KEY?.trim() || process.env.GPAAS_API_KEY?.trim()
       state.apiKey = stored?.token || envKey || "synapse-local"
-      return { stored, envKey }
+      state.stored = stored
+      state.envKey = envKey
     })
 
-    const loadCatalog = Effect.gen(function* () {
-      const cfg: any = {
-        provider: {
-          [SYNAPSE_PROVIDER_ID]: {
-            npm: "@ai-sdk/openai-compatible",
-            name: "Alterspective Synapse",
-            options: { baseURL },
-            models: { ...SYNAPSE_FALLBACK_MODELS },
-          },
-        },
-      }
-      if (privacyTier) applyPrivacyTierHeader(cfg, privacyTier)
+    const loadCatalog = Effect.promise(() =>
+      catalog.refresh(state.stored ? synapseModelsToken(state.stored) : { token: state.envKey, expired: false }),
+    )
 
-      const { stored, envKey } = yield* refreshApiKey
-
-      yield* Effect.promise(() =>
-        loadSynapseModels(cfg, {
-          defaultBaseURL: baseURL,
-          userAgent: `opencode/${InstallationVersion}`,
-          cache: fileSynapseModelsCache(),
-          resolveToken: async () => (stored ? synapseModelsToken(stored) : { token: envKey, expired: false }),
-        }),
-      )
-
-      state.entries = cfg.provider?.[SYNAPSE_PROVIDER_ID]?.models ?? {
-        [SYNAPSE_AUTO_MODEL]: defaultAutoModel(),
-        ...SYNAPSE_FALLBACK_MODELS,
-      }
-    })
-
+    yield* refreshApiKey
     yield* loadCatalog
+
+    if (catalog.interval > 0) {
+      yield* Effect.gen(function* () {
+        yield* Effect.sleep(catalog.delay())
+        if (!(yield* loadCatalog)) return
+        yield* ctx.provider.reload()
+        yield* ctx.model.reload()
+      }).pipe(Effect.forever, Effect.forkScoped)
+    }
 
     yield* ctx.integration.transform((integrations) => {
       integrations.update(SYNAPSE_PROVIDER_ID, (integration) => {
@@ -316,7 +295,7 @@ export const SynapseProviderPlugin = define({
         }
       }
       providers.update(SYNAPSE_PROVIDER_ID, (provider) => {
-        provider.name = "Alterspective Synapse"
+        provider.name = catalog.providerName()
         provider.activation = "enabled"
         provider.package = "@opencode/ai/providers/openai-compatible"
         provider.settings = {
@@ -327,7 +306,7 @@ export const SynapseProviderPlugin = define({
         }
         provider.integrationID = integrationID
       })
-      for (const [id, entry] of Object.entries(state.entries)) {
+      for (const [id, entry] of Object.entries(catalog.entries)) {
         providers.models.update(SYNAPSE_PROVIDER_ID, id, (model) => {
           model.modelID = Model.ID.make(id)
           model.name = entry.name || id
@@ -371,6 +350,8 @@ export const SynapseProviderPlugin = define({
                 }
               }
               yield* refreshApiKey
+              // Switch the chat credential immediately, without exposing the previous account's catalogue.
+              catalog.disconnect()
               yield* ctx.provider.reload()
               yield* loadCatalog
               yield* ctx.provider.reload()
