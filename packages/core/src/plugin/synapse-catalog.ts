@@ -1,5 +1,5 @@
+import { Effect } from "effect"
 import { readOffers, type Offers } from "./synapse-upgrades.js"
-import { createHash } from "node:crypto"
 import type { Config } from "@opencode/plugin"
 import {
   SYNAPSE_FALLBACK_MODELS,
@@ -7,12 +7,11 @@ import {
   defaultAutoModel,
   loadSynapseModels,
   type SynapseModelsFetch,
-  type SynapseModelsCache,
   type SynapseModelEntry,
 } from "./synapse-models.js"
 
 type EntryMap = Record<string, SynapseModelEntry>
-type Connection = { token?: string; expired: boolean }
+type Connection = { token?: string; expired: boolean; accountID?: string }
 type Status = "live" | "offline" | "sign-in"
 type Options = {
   url: string
@@ -20,7 +19,6 @@ type Options = {
   privacy?: string
   fetch?: SynapseModelsFetch
   interval?: string
-  cache?: SynapseModelsCache
 }
 
 function intervalMs(value?: string) {
@@ -33,6 +31,7 @@ function intervalMs(value?: string) {
 export class SynapseCatalog {
   readonly options: Options
   readonly interval: number
+  private switching = false
   private failures = 0
   private pending?: Promise<boolean>
   private generation = 0
@@ -47,7 +46,29 @@ export class SynapseCatalog {
     this.interval = intervalMs(options.interval)
   }
 
+  get apiKey() {
+    return this.previous?.token || "synapse-local"
+  }
+
+  // OAuth updates can rotate tokens without emitting a credential switch.
+  poll<R>(read: Effect.Effect<Connection>, reload: () => Effect.Effect<void, never, R>, activate = false) {
+    const catalog = this
+    return Effect.gen(function* () {
+      if (catalog.switching && !activate) return false
+      const ticket = catalog.generation
+      const next = yield* read
+      if (ticket !== catalog.generation) return false
+      const previous = catalog.previous
+      const changed = previous?.token !== next.token || previous?.accountID !== next.accountID
+      if (activate) catalog.switching = false
+      const request = catalog.refresh(next)
+      if ((changed && previous) || (activate && ticket > 0)) yield* reload()
+      return yield* Effect.promise(() => request)
+    })
+  }
+
   disconnect() {
+    this.switching = true
     this.generation++
     this.previous = undefined
     this.pending = undefined
@@ -69,11 +90,16 @@ export class SynapseCatalog {
   }
 
   refresh(credential: Connection) {
-    if (this.previous?.token !== credential.token || this.previous?.expired !== credential.expired) {
+    const changed = this.previous?.token !== credential.token || this.previous?.accountID !== credential.accountID
+    if (changed || this.previous?.expired !== credential.expired) {
       this.generation++
       this.offers = undefined
       this.pending = undefined
-      if (this.previous?.token !== credential.token) this.live = undefined
+      if (changed) {
+        this.live = undefined
+        this.entries = { ...SYNAPSE_FALLBACK_MODELS }
+        this.status = "offline"
+      }
       this.previous = credential
       this.failures = 0
     }
@@ -93,20 +119,16 @@ export class SynapseCatalog {
       provider: { synapse: { options: { baseURL: url, headers }, models: { ...SYNAPSE_FALLBACK_MODELS } } },
     }
     let login = credential.expired
-    // Cache visibility differs between accounts and privacy settings. Never persist a bearer token.
-    const scope = createHash("sha256")
-      .update(JSON.stringify([url, privacy, credential.token]))
-      .digest("hex")
+    // The running provider owns the last good list. Never persist a caller's catalogue or offers.
     const result = await loadSynapseModels(cfg, {
       defaultBaseURL: url,
       userAgent,
       resolveToken: async () => credential,
       cache: {
-        read: async () => this.live ?? this.options.cache?.read(scope),
+        read: async () => generation === this.generation ? this.live : undefined,
         write: async (_, entries) => {
           if (generation !== this.generation) return
           this.live = entries
-          await this.options.cache?.write(scope, entries)
         },
       },
       fetch: async (input, init) => {

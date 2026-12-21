@@ -1,3 +1,4 @@
+import { Effect } from "effect"
 import { describe, expect, test } from "bun:test"
 import { SynapseCatalog } from "../../src/plugin/synapse-catalog"
 
@@ -102,4 +103,66 @@ test("a credential switch drops visible and pending account-specific entries imm
   pending.resolve(live("stale"))
   await old
   expect(catalog.entries.stale).toBeUndefined()
+})
+
+test("poll rereads rotating OAuth credentials even without a switch, changes chat and scopes the cache", async () => {
+  const tokens: (string | null)[] = []
+  const catalog = new SynapseCatalog({
+    ...defaults,
+    fetch: async (_, init) => {
+      tokens.push(new Headers(init.headers).get("authorization"))
+      return tokens.length === 2 || tokens.length === 4 ? new Response(null, { status: 503 }) : live()
+    },
+  })
+  let next = { ...auth, accountID: "one" }
+  const reloaded: string[] = []
+  const poll = catalog.poll(Effect.sync(() => next), () => Effect.sync(() => { reloaded.push(catalog.apiKey) }))
+  await Effect.runPromise(poll)
+  next = { ...next, token: "rotated" }
+  await Effect.runPromise(poll)
+  expect(catalog.entries.a).toBeUndefined()
+  expect(catalog.status).toBe("offline")
+  await Effect.runPromise(poll)
+  expect(tokens).toEqual(["Bearer test", "Bearer rotated", "Bearer rotated"])
+  expect(reloaded).toEqual(["rotated"])
+  next = { ...next, accountID: "two", token: "other" }
+  await Effect.runPromise(poll)
+  expect(catalog.entries.a).toBeUndefined()
+  await Effect.runPromise(poll)
+  expect(catalog.entries.a).toBeDefined()
+  catalog.disconnect()
+  expect(catalog.entries.a).toBeUndefined()
+})
+
+test("switch discards a slow credential lookup and pauses polling through sign-out", async () => {
+  const started = Promise.withResolvers<void>()
+  const late = Promise.withResolvers<typeof auth>()
+  const catalog = new SynapseCatalog({ ...defaults, fetch: async () => live("current") })
+  const read = Effect.promise(() => { started.resolve(); return late.promise })
+  const reload = () => Effect.void
+  const old = Effect.runPromise(catalog.poll(read, reload))
+  await started.promise
+  catalog.disconnect()
+  expect(await Effect.runPromise(catalog.poll(Effect.succeed(auth), reload))).toBe(false)
+  await Effect.runPromise(catalog.poll(Effect.succeed({ ...auth, token: "new" }), reload, true))
+  late.resolve(auth)
+  expect(await old).toBe(false)
+  expect(catalog.apiKey).toBe("new")
+  expect(catalog.entries.current).toBeDefined()
+})
+
+test("rotation under the same login discards an outstanding reply even on offline recovery", async () => {
+  const late = Promise.withResolvers<Response>()
+  const catalog = new SynapseCatalog({
+    ...defaults,
+    fetch: async (_, init) => new Headers(init.headers).get("authorization") === "Bearer old"
+      ? late.promise : new Response(null, { status: 503 }),
+  })
+  const pending = catalog.refresh({ token: "old", expired: false, accountID: "same" })
+  await catalog.refresh({ token: "new", expired: false, accountID: "same" })
+  late.resolve(live("stale"))
+  expect(await pending).toBe(false)
+  expect(catalog.entries.stale).toBeUndefined()
+  expect(catalog.status).toBe("offline")
+  expect(catalog.apiKey).toBe("new")
 })

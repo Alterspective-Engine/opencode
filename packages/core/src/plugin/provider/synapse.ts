@@ -13,7 +13,6 @@ import { isDeviceClient, revokeKeystoneToken } from "../keystone-device.js"
 import {
   SYNAPSE_AUTO_MODEL,
   SYNAPSE_PROVIDER_ID,
-  fileSynapseModelsCache,
   isSynapseRefreshSuccessor,
   readStoredSynapseCredential,
   writeAuthJsonEntry,
@@ -180,14 +179,15 @@ export const SynapseProviderPlugin = define({
       }
     }
 
-    const readActiveCredential = Effect.gen(function* (): Effect.fn.Return<SynapseStoredCredential | undefined> {
+    type Stored = SynapseStoredCredential & { accountID?: string }
+    const readActiveCredential = (persist: boolean) => Effect.gen(function* (): Effect.fn.Return<Stored | undefined> {
       if (Option.isSome(credentials)) {
         const saved = yield* credentials.value.list(integrationID)
         const activeInfo = saved.at(-1)
         if (activeInfo?.value.type === "key") {
           const key = activeInfo.value.key.trim()
           if (key) {
-            if (persistAuthFile) {
+            if (persist && persistAuthFile) {
               const fileCred = yield* Effect.promise(() => readStoredSynapseCredential().catch(() => undefined))
               if (fileCred?.token !== key) {
                 yield* Effect.promise(() =>
@@ -204,9 +204,9 @@ export const SynapseProviderPlugin = define({
           if (token) {
             const fileCred = yield* Effect.promise(() => readStoredSynapseCredential().catch(() => undefined))
             if (isSynapseRefreshSuccessor(fileCred, oauthValue)) {
-              return fileCred
+              return { ...fileCred, accountID: activeInfo.id }
             }
-            if (persistAuthFile && fileCred?.token !== token) {
+            if (persist && persistAuthFile && fileCred?.token !== token) {
               yield* Effect.promise(() =>
                 writeAuthJsonEntry(SYNAPSE_PROVIDER_ID, {
                   type: "api",
@@ -220,6 +220,7 @@ export const SynapseProviderPlugin = define({
               )
             }
             return {
+              accountID: activeInfo.id,
               token,
               refreshToken: oauthValue.refresh || undefined,
               expiresAt: oauthValue.expires || undefined,
@@ -241,29 +242,27 @@ export const SynapseProviderPlugin = define({
       userAgent: `opencode/${InstallationVersion}`,
       privacy: privacyTier,
       interval: process.env.OPENCODE_SYNAPSE_CATALOG_INTERVAL_SECONDS,
-      cache: fileSynapseModelsCache(),
     })
-    const state: { apiKey: string; stored?: SynapseStoredCredential; envKey?: string } = { apiKey: "synapse-local" }
-
-    const refreshApiKey = Effect.gen(function* () {
-      const stored = yield* readActiveCredential
-      const envKey = process.env.SYNAPSE_API_KEY?.trim() || process.env.GPAAS_API_KEY?.trim()
-      state.apiKey = stored?.token || envKey || "synapse-local"
-      state.stored = stored
-      state.envKey = envKey
+    const resolveConnection = (persist: boolean) => Effect.gen(function* () {
+      const stored = yield* readActiveCredential(persist)
+      if (stored) {
+        const accountID = stored.accountID ?? (stored.refreshToken ? "device" : undefined)
+        return { ...synapseModelsToken(stored), accountID }
+      }
+      return { token: process.env.SYNAPSE_API_KEY?.trim() || process.env.GPAAS_API_KEY?.trim(), expired: false }
     })
+    const loadCatalog = (persist: boolean) => catalog.poll(resolveConnection(persist), () => ctx.provider.reload(), persist)
 
-    const loadCatalog = Effect.promise(() =>
-      catalog.refresh(state.stored ? synapseModelsToken(state.stored) : { token: state.envKey, expired: false }),
-    )
-
-    yield* refreshApiKey
-    yield* loadCatalog
+    yield* Effect.addFinalizer(() => Effect.sync(() => catalog.disconnect()))
+    yield* loadCatalog(true)
 
     if (catalog.interval > 0) {
       yield* Effect.gen(function* () {
         yield* Effect.sleep(catalog.delay())
-        if (!(yield* loadCatalog)) return
+        const updated = yield* loadCatalog(false).pipe(
+          Effect.catchCause(() => Effect.logWarning("Synapse catalogue refresh failed").pipe(Effect.as(false))),
+        )
+        if (!updated) return
         yield* ctx.provider.reload()
         yield* ctx.model.reload()
       }).pipe(Effect.forever, Effect.forkScoped)
@@ -301,7 +300,7 @@ export const SynapseProviderPlugin = define({
         provider.settings = {
           baseURL,
           provider: SYNAPSE_PROVIDER_ID,
-          apiKey: state.apiKey,
+          apiKey: catalog.apiKey,
           ...(privacyTier ? { headers: { "x-privacy-tier": privacyTier } } : {}),
         }
         provider.integrationID = integrationID
@@ -335,6 +334,7 @@ export const SynapseProviderPlugin = define({
           Stream.filter((event) => event.data.integrationID === SYNAPSE_PROVIDER_ID),
           Stream.runForEach((event) =>
             Effect.gen(function* () {
+              catalog.disconnect()
               if (event.data.credentialID === null && persistAuthFile) {
                 const revoking = yield* Effect.promise(() => clearStoredSynapseSignIn())
                 // The revoke runs on (10 s cap) while the provider reloads; its outcome is logged.
@@ -349,11 +349,7 @@ export const SynapseProviderPlugin = define({
                   )
                 }
               }
-              yield* refreshApiKey
-              // Switch the chat credential immediately, without exposing the previous account's catalogue.
-              catalog.disconnect()
-              yield* ctx.provider.reload()
-              yield* loadCatalog
+              yield* loadCatalog(true)
               yield* ctx.provider.reload()
               yield* ctx.model.reload()
             }),

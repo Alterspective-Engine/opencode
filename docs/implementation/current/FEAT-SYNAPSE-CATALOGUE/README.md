@@ -10,4 +10,6 @@ If the provider shows **catalogue offline**, the last available list can be stal
 
 This increment parses the optional successor metadata and tests consent, expiry, withdrawal and reversal in isolation. Manual refresh and persistent per-session upgrade controls are still tracked in #340. A family name from discovery cannot be used as a model ID until the gateway accepts it.
 
+Each poll reads the active credential again. Renewing a device sign-in updates chat and discovery together. Each running provider holds its last good list in memory. An offline restart uses the configured and built-in choices. Switching accounts, renewing the token or closing the provider invalidates the list and outstanding reads. Zero disables the timer only. Startup discovery still runs.
+
 Run `bun run test:fast` in the repository root for mapped tests. In a browser, leave a model search open, introduce a second chat model at the test endpoint and verify it appears. Return HTTP 401 on the next read. The provider should ask for sign-in while the previously visible model stays in the picker.
