@@ -1,4 +1,4 @@
-import { Effect } from "effect"
+import { Effect, FiberHandle } from "effect"
 import { readOffers, type Offers } from "./synapse-upgrades.js"
 import type { Config } from "@opencode/plugin"
 import {
@@ -44,6 +44,19 @@ export class SynapseCatalog {
   constructor(options: Options) {
     this.options = options
     this.interval = intervalMs(options.interval)
+  }
+
+  // The switch stream must stay responsive while discovery for the new account is pending.
+  switches<R>(activate: Effect.Effect<void, never, R>) {
+    const catalog = this
+    return Effect.gen(function* () {
+      const loading = yield* FiberHandle.make<void, never>()
+      return <A = never>(before: Effect.Effect<void, never, A> = Effect.void) => Effect.gen(function* () {
+        catalog.disconnect()
+        yield* before
+        yield* FiberHandle.run(loading, activate)
+      })
+    })
   }
 
   get apiKey() {

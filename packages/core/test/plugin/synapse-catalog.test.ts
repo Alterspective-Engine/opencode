@@ -166,3 +166,38 @@ test("rotation under the same login discards an outstanding reply even on offlin
   expect(catalog.status).toBe("offline")
   expect(catalog.apiKey).toBe("new")
 })
+
+test("a second switch starts discovery while the previous response is still held", async () => {
+  const old = Promise.withResolvers<Response>()
+  const started = Promise.withResolvers<void>()
+  const published = Promise.withResolvers<void>()
+  const catalog = new SynapseCatalog({
+    ...defaults,
+    fetch: async (_, init) => {
+      if (new Headers(init.headers).get("authorization") === "Bearer second") {
+        started.resolve()
+        return old.promise
+      }
+      return live("third")
+    },
+  })
+  let token = "second"
+  const seen: string[] = []
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const read = Effect.sync(() => ({ token, expired: false }))
+    const change = yield* catalog.switches(Effect.gen(function* () {
+      yield* catalog.poll(read, () => Effect.void, true)
+      seen.push(catalog.apiKey)
+      if (catalog.entries.third) published.resolve()
+    }))
+    yield* change()
+    yield* Effect.promise(() => started.promise)
+    token = "third"
+    yield* change()
+    yield* Effect.promise(() => published.promise)
+    old.resolve(live("second"))
+    yield* Effect.yieldNow
+    expect(seen).toEqual(["third"])
+    expect(catalog.entries.second).toBeUndefined()
+  })))
+})

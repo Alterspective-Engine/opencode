@@ -328,32 +328,30 @@ export const SynapseProviderPlugin = define({
     })
 
     if (Option.isSome(bus)) {
+      const signOut = Effect.gen(function* () {
+        const revoking = yield* Effect.promise(() => clearStoredSynapseSignIn())
+        // The revoke runs on (10 s cap) while the provider reloads; its outcome is logged.
+        if (revoking) {
+          yield* Effect.promise(() => revoking.revoked).pipe(
+            Effect.flatMap((revoked) =>
+              revoked
+                ? Effect.logInfo("synapse sign-out: Keystone revoked the device refresh token")
+                : Effect.logWarning("synapse sign-out: Keystone did not confirm the device refresh token revoke"),
+            ),
+            Effect.forkScoped,
+          )
+        }
+      })
+      const change = yield* catalog.switches(Effect.gen(function* () {
+        yield* loadCatalog(true)
+        yield* ctx.provider.reload()
+        yield* ctx.model.reload()
+      }))
       yield* bus.value
         .subscribe(Credential.Event.Switched)
         .pipe(
           Stream.filter((event) => event.data.integrationID === SYNAPSE_PROVIDER_ID),
-          Stream.runForEach((event) =>
-            Effect.gen(function* () {
-              catalog.disconnect()
-              if (event.data.credentialID === null && persistAuthFile) {
-                const revoking = yield* Effect.promise(() => clearStoredSynapseSignIn())
-                // The revoke runs on (10 s cap) while the provider reloads; its outcome is logged.
-                if (revoking) {
-                  yield* Effect.promise(() => revoking.revoked).pipe(
-                    Effect.flatMap((revoked) =>
-                      revoked
-                        ? Effect.logInfo("synapse sign-out: Keystone revoked the device refresh token")
-                        : Effect.logWarning("synapse sign-out: Keystone did not confirm the device refresh token revoke"),
-                    ),
-                    Effect.forkScoped,
-                  )
-                }
-              }
-              yield* loadCatalog(true)
-              yield* ctx.provider.reload()
-              yield* ctx.model.reload()
-            }),
-          ),
+          Stream.runForEach((event) => change(event.data.credentialID === null && persistAuthFile ? signOut : Effect.void)),
           Effect.forkScoped({ startImmediately: true }),
         )
     }
