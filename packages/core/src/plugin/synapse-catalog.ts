@@ -1,11 +1,13 @@
 import { Effect, FiberHandle } from "effect"
 import { readOffers, type Offers } from "./synapse-upgrades.js"
-import type { Config } from "@opencode/plugin"
+import { z } from "zod"
 import {
   SYNAPSE_FALLBACK_MODELS,
   SYNAPSE_AUTO_MODEL,
   defaultAutoModel,
-  loadSynapseModels,
+  parseSynapseModelList,
+  SYNAPSE_MODELS_TIMEOUT_MS,
+  synapseModelsUrl,
   type SynapseModelsFetch,
   type SynapseModelEntry,
 } from "./synapse-models.js"
@@ -51,11 +53,12 @@ export class SynapseCatalog {
     const catalog = this
     return Effect.gen(function* () {
       const loading = yield* FiberHandle.make<void, never>()
-      return <A = never>(before: Effect.Effect<void, never, A> = Effect.void) => Effect.gen(function* () {
-        catalog.disconnect()
-        yield* before
-        yield* FiberHandle.run(loading, activate)
-      })
+      return <A = never>(before: Effect.Effect<void, never, A> = Effect.void) =>
+        Effect.gen(function* () {
+          catalog.disconnect()
+          yield* before
+          yield* FiberHandle.run(loading, activate)
+        })
     })
   }
 
@@ -125,64 +128,90 @@ export class SynapseCatalog {
   }
 
   private async read(credential: Connection, generation: number) {
-    const { url, privacy, userAgent } = this.options
-    const headers = { "x-synapse-model-upgrades": "1", ...(privacy ? { "x-privacy-tier": privacy } : {}) }
-    let approvals: unknown
-    const cfg: Config = {
-      provider: { synapse: { options: { baseURL: url, headers }, models: { ...SYNAPSE_FALLBACK_MODELS } } },
-    }
-    let login = credential.expired
-    // The running provider owns the last good list. Never persist a caller's catalogue or offers.
-    const result = await loadSynapseModels(cfg, {
-      defaultBaseURL: url,
-      userAgent,
-      resolveToken: async () => credential,
-      cache: {
-        read: async () => generation === this.generation ? this.live : undefined,
-        write: async (_, entries) => {
-          if (generation !== this.generation) return
-          this.live = entries
-        },
-      },
-      fetch: async (input, init) => {
-        const response = await (this.options.fetch ?? fetch)(input, { ...init, redirect: "error" })
-        if (response.status === 401 || response.status === 403) login = true
-        if (!response.ok) return response
-        const body: unknown = await response.json()
-        if (record(body)) approvals = body.upgrades
-        return Response.json(filterCatalogue(body, privacy === "local-only"))
-      },
-    })
+    const snapshot = credential.expired
+      ? { status: "sign-in" as const }
+      : await this.discover(credential.token).catch(() => ({ status: "offline" as const }))
     if (generation !== this.generation) return false
-    this.failures = result === "live" ? 0 : this.failures + 1
-    const previousStatus = this.status
-    this.status = login ? "sign-in" : result === "live" ? "live" : "offline"
-    const next = cfg.provider?.synapse?.models ?? {}
-    const offers = result === "live" ? readOffers(approvals, new Set(Object.keys(next))) : undefined
+
+    // A validated snapshot is authoritative even when it withdraws the last eligible model.
+    if (snapshot.status === "live") this.live = snapshot.models
+    this.failures = snapshot.status === "live" ? 0 : this.failures + 1
+    const next = { ...SYNAPSE_FALLBACK_MODELS, ...this.live, [SYNAPSE_AUTO_MODEL]: defaultAutoModel() }
+    const offers =
+      snapshot.status === "live" ? readOffers(snapshot.upgrades, new Set(Object.keys(this.live ?? {}))) : undefined
     const changed =
-      previousStatus !== this.status ||
+      this.status !== snapshot.status ||
       this.offers?.revision !== offers?.revision ||
       JSON.stringify(this.entries) !== JSON.stringify(next)
+    this.status = snapshot.status
     this.offers = offers
     this.entries = next
     return changed
   }
+
+  private async discover(token?: string) {
+    const { url, privacy, userAgent } = this.options
+    const headers = new Headers({
+      accept: "application/json",
+      "user-agent": userAgent,
+      "x-synapse-model-upgrades": "1",
+    })
+    if (privacy) headers.set("x-privacy-tier", privacy)
+    if (token) {
+      headers.set("authorization", "Bearer " + token)
+      headers.set("x-api-key", token)
+    }
+    const response = await (this.options.fetch ?? fetch)(synapseModelsUrl(url), {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(SYNAPSE_MODELS_TIMEOUT_MS),
+    })
+    if (response.status !== 200) {
+      await response.body?.cancel()
+      return {
+        status: response.status === 401 || response.status === 403 ? ("sign-in" as const) : ("offline" as const),
+      }
+    }
+    const snapshot = filterCatalogue(await response.json(), privacy === "local-only")
+    return { status: "live" as const, models: parseSynapseModelList(snapshot), upgrades: snapshot.upgrades }
+  }
 }
 
-function record(item: unknown): item is Record<string, unknown> {
-  return typeof item === "object" && item !== null
-}
+const row = z.object({
+  id: z.string().trim().min(1),
+  capabilities: z
+    .object({
+      ops: z.array(z.string().min(1)).min(1).optional(),
+      tools: z.boolean(),
+      reasoning: z.union([z.string(), z.boolean()]).optional(),
+      suitability: z.record(z.string(), z.number()).optional(),
+    })
+    .refine((caps) => !caps.tools || !!caps.ops),
+  loaded: z.boolean().optional(),
+  routable: z.boolean().optional(),
+  routableUnknownReason: z.string().min(1).optional(),
+  residency: z.enum(["onprem", "elastic", "cloud"]),
+  contextWindow: z.number().int().positive().optional(),
+  maxOutput: z.number().int().positive().optional(),
+})
+
+const envelope = z.object({
+  object: z.literal("list").optional(),
+  data: z.array(row),
+  upgrades: z.unknown().optional(),
+  error: z.never().optional(),
+})
 
 export function filterCatalogue(body: unknown, local: boolean) {
-  const rows = Array.isArray(body) ? body : record(body) ? body.data : undefined
-  if (!Array.isArray(rows)) throw Error("Invalid Synapse model list")
-  const data = rows.filter(
-    (row) =>
-      record(row) &&
-      row.routable !== false &&
-      !row.routableUnknownReason &&
-      row.loaded !== false &&
-      (!local || row.residency === "onprem"),
+  const parsed = envelope.parse(Array.isArray(body) ? { data: body } : body)
+  if (new Set(parsed.data.map((item) => item.id)).size !== parsed.data.length) throw Error("Duplicate Synapse model ID")
+  const data = parsed.data.filter(
+    (item) =>
+      item.routable !== false &&
+      !item.routableUnknownReason &&
+      item.loaded !== false &&
+      (!local || item.residency === "onprem"),
   )
-  return { ...(record(body) && !Array.isArray(body) ? body : {}), data }
+  return { ...parsed, data }
 }

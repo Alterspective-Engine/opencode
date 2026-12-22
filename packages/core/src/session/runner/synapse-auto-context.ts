@@ -1,3 +1,6 @@
+import { z } from "zod"
+import { applySynapseHeaders, normalizeSynapseBody } from "../../plugin/synapse-wire.js"
+import { preflightBearer } from "../../plugin/synapse-legacy-auth.js"
 import type { LLMRequest } from "@opencode/ai/effect"
 import { Cause, Effect } from "effect"
 import { HttpClientRequest } from "effect/http"
@@ -33,41 +36,60 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function admitted(value: unknown, reply: number) {
-  return (
-    record(value) &&
-    value.routed === true &&
-    !value.error &&
-    record(value.route) &&
-    value.route.residency === "onprem" &&
-    typeof value.route.instanceId === "string" &&
-    value.route.instanceId.length > 0 &&
-    typeof value.route.model === "string" &&
-    value.route.model.length > 0 &&
-    typeof value.estimatedTokens === "number" &&
-    Number.isSafeInteger(value.estimatedTokens) &&
-    value.estimatedTokens > reply
-  )
+const verdict = z.discriminatedUnion("routed", [
+  z.object({
+    routed: z.literal(true),
+    error: z.never().optional(),
+    route: z.object({
+      residency: z.literal("onprem"),
+      instanceId: z.string().trim().min(1),
+      model: z.string().trim().min(1),
+    }),
+    estimatedTokens: z.number().int().positive(),
+  }),
+  z.object({
+    routed: z.literal(false),
+    route: z.never().optional(),
+    ladder: z.never().optional(),
+    estimatedTokens: z.number().int().positive(),
+    error: z.object({
+      code: z.literal("context_overflow"),
+      reason: z.literal("context_overflow"),
+      httpStatus: z.literal(400),
+      model: z.string().trim().min(1),
+      maxTokens: z.number().int().positive(),
+      actualTokens: z.number().int().positive(),
+    }),
+  }),
+])
+
+function classify(value: unknown, reply: number) {
+  const parsed = verdict.safeParse(value)
+  if (!parsed.success) return "unknown"
+  const result = parsed.data
+  if (result.routed) return result.estimatedTokens > reply ? "admitted" : "unknown"
+  if (result.error.actualTokens !== result.estimatedTokens || result.error.maxTokens >= result.estimatedTokens)
+    return "unknown"
+  return "overflow"
 }
 
-// Use the provider's own authentication and encoding. Do not dispatch chat, run tools,
-// chase redirects, or send a request to a destination selected by a model hook.
-async function explain(wire: Request, signal: AbortSignal) {
+// Always validate the prepared destination and session before resolving any credential. Never invoke chat.
+async function explain(wire: Request, owner: object | undefined, signal: AbortSignal) {
   const url = destination(wire.url)
   const headers = new Headers(wire.headers)
   const bearer = headers.get("authorization")
-  if (
-    !url ||
-    !bearer?.startsWith("Bearer ") ||
-    ["Bearer synapse-local", "Bearer oauth-synapse-bearer"].includes(bearer)
-  )
-    return false
-  if (!headers.get("x-session-id") || headers.has("content-encoding")) return false
-  if (headers.get("x-privacy-tier") !== "local-only") return false
+  if (!url || !bearer?.startsWith("Bearer ") || !headers.get("x-session-id") || headers.has("content-encoding"))
+    return "unknown"
+  if (headers.get("x-privacy-tier") !== "local-only") return "unknown"
   const body: unknown = await wire.json()
-  if (!record(body) || body.model !== "auto" || !Array.isArray(body.messages)) return false
+  if (!record(body) || body.model !== "auto" || !Array.isArray(body.messages)) return "unknown"
   const reply = body.max_completion_tokens ?? body.max_tokens
-  if (typeof reply !== "number" || !Number.isSafeInteger(reply) || reply <= 0) return false
+  if (typeof reply !== "number" || !Number.isSafeInteger(reply) || reply <= 0) return "unknown"
+
+  const token = await preflightBearer(owner, bearer.slice(7))
+  if (!token || token === "synapse-local" || token === "oauth-synapse-bearer" || signal.aborted) return "unknown"
+  normalizeSynapseBody(body)
+  headers.set("x-quality-tier", applySynapseHeaders(headers, token, "auto", "local-only"))
   headers.delete("content-length")
   headers.set("content-type", "application/json")
   headers.set("accept", "application/json")
@@ -80,35 +102,38 @@ async function explain(wire: Request, signal: AbortSignal) {
   })
   if (response.status !== 200) {
     await response.body?.cancel()
-    return false
+    return response.status >= 500 || response.status === 408 ? "retry" : "unknown"
   }
-  return admitted(await response.json(), reply)
+  return classify(await response.json(), reply)
 }
 
 const probe = Effect.fn("Synapse.explainAuto")(function* (request: LLMRequest) {
   const route = request.model.route
-  if (route.transport.id !== "http-json") return
+  if (route.transport.id !== "http-json") return "unknown" as const
   const headers = Object.fromEntries(
-    Object.entries(request.headers ?? {}).filter(([name]) => name.toLowerCase() !== "x-privacy-tier"),
+    Object.entries(request.headers ?? {}).filter(
+      ([name]) => !["x-task-type", "x-privacy-tier"].includes(name.toLowerCase()),
+    ),
   )
-  // The native provider may omit the task hint. Use the same task on both paths.
-  if (!Object.keys(headers).some((name) => name.toLowerCase() === "x-task-type")) headers["x-task-type"] = "code"
-  const local = { ...request, headers: { ...headers, "x-privacy-tier": "local-only" } }
+  const local = { ...request, headers: { ...headers, "x-task-type": "code", "x-privacy-tier": "local-only" } }
   const body = yield* route.body.from(local)
   const prepared: unknown = yield* route.prepareTransport(body, local)
-  if (!record(prepared) || !HttpClientRequest.isHttpClientRequest(prepared.request)) return
+  if (!record(prepared) || !HttpClientRequest.isHttpClientRequest(prepared.request)) return "unknown" as const
   const wire = yield* HttpClientRequest.toWeb(prepared.request)
-  const fits = yield* Effect.tryPromise((signal) => explain(wire, signal))
-  if (fits) return local
+  const result = yield* Effect.tryPromise((signal) => explain(wire, request.headers, signal))
+  return result === "admitted" ? local : result
 })
 
-export function fitsLocalRoute(request: LLMRequest) {
-  return probe(request).pipe(
+export const fitsLocalRoute = Effect.fn("Synapse.checkCapacity")(function* (request: LLMRequest) {
+  const attempt = probe(request).pipe(
     Effect.timeout(timeout),
     Effect.catchCause((cause) =>
       Cause.hasInterrupts(cause)
         ? Effect.failCause(Cause.fromReasons<never>(cause.reasons.filter(Cause.isInterruptReason)))
-        : Effect.succeed(undefined),
+        : Effect.succeed("retry" as const),
     ),
   )
-}
+  const first = yield* attempt
+  const result = first === "retry" ? yield* Effect.sleep(100).pipe(Effect.andThen(attempt)) : first
+  return result === "retry" ? ("unknown" as const) : result
+})

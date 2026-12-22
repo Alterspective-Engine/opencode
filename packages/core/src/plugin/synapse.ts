@@ -1,3 +1,4 @@
+import { applySynapseHeaders, normalizeSynapseBody } from "./synapse-wire.js"
 import { tool, type Hooks, type PluginInput } from "@opencode/plugin"
 import { createServer } from "http"
 import path from "path"
@@ -8,9 +9,9 @@ import { InstallationVersion } from "../installation/version.js"
 import { Global } from "@opencode/util/global"
 import { Flock } from "@opencode/util/flock"
 import { FSUtil } from "@opencode/util/fs-util"
-import { failedToolFromEvent, INJECTED_LEARNINGS_LIMIT, learningStorePaths, sessionObserver, sanitizeJsonSchemaForOpenAI } from "./observer"
+import { failedToolFromEvent, INJECTED_LEARNINGS_LIMIT, learningStorePaths, sessionObserver } from "./observer"
 import { redactToolResult } from "./secret-redaction"
-import { EscalationTracker, baseQualityTier, classifyFailure, malformedToolCallFromEvent } from "./synapse-escalation"
+import { EscalationTracker, classifyFailure, malformedToolCallFromEvent } from "./synapse-escalation"
 import {
   PinnedFallbackMemory,
   SYNAPSE_AUTO_ROUTE,
@@ -502,36 +503,7 @@ export async function refreshKeystoneToken(
   }
 }
 
-// vLLM-based on-prem backends reject any system message that is not at index 0
-// ("System message must be at the beginning."). opencode emits the provider header
-// and plugin system blocks as separate leading system messages — collapse every
-// system/developer message into exactly one message at the front.
-export function normalizeSystemMessages(
-  messages: Array<{ role?: unknown; content?: unknown }>,
-): Array<{ role?: unknown; content?: unknown }> {
-  const systemTexts: string[] = []
-  const rest: Array<{ role?: unknown; content?: unknown }> = []
-  let systemTemplate: { role?: unknown; content?: unknown } | undefined
-
-  for (const m of messages) {
-    if (m.role === "system" || m.role === "developer") {
-      systemTemplate ??= m
-      const text =
-        typeof m.content === "string"
-          ? m.content
-          : Array.isArray(m.content)
-            ? m.content.map((c: any) => (typeof c === "string" ? c : c?.text || "")).join("\n")
-            : String(m.content ?? "")
-      if (text.trim()) systemTexts.push(text)
-    } else {
-      rest.push(m)
-    }
-  }
-
-  if (systemTexts.length === 0) return messages
-  if (systemTexts.length === 1 && messages[0] === systemTemplate) return messages
-  return [{ ...systemTemplate, role: "system", content: systemTexts.join("\n\n") }, ...rest]
-}
+export { normalizeSystemMessages } from "./synapse-wire.js"
 
 /** Collapse the system blocks, in order, into a single entry (mutates `system`). */
 export function foldSystemBlocks(system: string[]): void {
@@ -1214,48 +1186,57 @@ export async function SynapseAuthPlugin(input: PluginInput, options?: SynapsePlu
         const isJwtToken = resolvedKey.startsWith("eyJ")
         bridgeMode = isJwtToken && !audienceIsSynapse(resolvedKey, restAudience)
 
+        async function activeBearer() {
+          // An earlier refresh may still be saving its rotated token.
+          await synapseCredentialState.save
+          const currentAuth = await getAuth()
+          const storedToken =
+            currentAuth.type === "api"
+              ? currentAuth.key
+              : currentAuth.type === "oauth"
+                ? currentAuth.access
+                : ""
+
+          const meta = currentAuth.metadata ?? {}
+          // Prefer the newest refreshed credential held in memory over a stored one it replaced.
+          const cred = currentSynapseCredential({
+            token: storedToken,
+            refreshToken: meta.refreshToken || (currentAuth.type === "oauth" ? currentAuth.refresh : undefined),
+            expiresAt: Number(meta.expiresAt || (currentAuth.type === "oauth" ? currentAuth.expires : 0)) || undefined,
+            clientId: meta.clientId,
+            clientSecret: meta.clientSecret,
+            issuer: meta.issuer,
+          })
+          let activeToken = cred.token
+          const refreshToken = cred.refreshToken
+          const expires = cred.expiresAt ?? 0
+
+          const isExpiring = !expires || expires - Date.now() <= ACCESS_TOKEN_REFRESH_SKEW_MS || accessTokenIsExpiring(activeToken)
+
+          if (isExpiring && refreshToken) {
+            // Only the waiting is bounded. The grant itself always runs to the end and
+            // its new token is kept and saved, so a late reply is never thrown away.
+            const refreshed = await waitAtMost(
+              refreshSynapseCredential({ ...cred, refreshToken }),
+              options?.refreshWaitMs ?? SYNAPSE_CHAT_REFRESH_WAIT_MS,
+            )
+            if (refreshed) activeToken = refreshed
+            // Keep the chat path's guarantee: the rotated token is saved before use.
+            await synapseCredentialState.save
+          }
+          return activeToken
+        }
+
         return {
+          async preflightBearer() {
+            const active = await activeBearer()
+            if (privacyTier === "cloud-ok" || (active.startsWith("eyJ") && !audienceIsSynapse(active, restAudience))) return
+            return active
+          },
           apiKey: isJwtToken ? "oauth-synapse-bearer" : resolvedKey,
           baseURL: inferenceUrl,
           async fetch(requestInput: Request | string | URL, init?: RequestInit) {
-            // An earlier refresh may still be saving its rotated token.
-            await synapseCredentialState.save
-            const currentAuth = await getAuth()
-            const storedToken =
-              currentAuth.type === "api"
-                ? currentAuth.key
-                : currentAuth.type === "oauth"
-                  ? currentAuth.access
-                  : ""
-
-            const meta = (currentAuth as any).metadata || {}
-            // Prefer the newest refreshed credential held in memory over a stored one it replaced.
-            const cred = currentSynapseCredential({
-              token: storedToken,
-              refreshToken: meta.refreshToken || (currentAuth.type === "oauth" ? currentAuth.refresh : undefined),
-              expiresAt: Number(meta.expiresAt || (currentAuth.type === "oauth" ? currentAuth.expires : 0)) || undefined,
-              clientId: meta.clientId,
-              clientSecret: meta.clientSecret,
-              issuer: meta.issuer,
-            })
-            let activeToken = cred.token
-            const refreshToken = cred.refreshToken
-            const expires = cred.expiresAt ?? 0
-
-            const isExpiring = !expires || expires - Date.now() <= ACCESS_TOKEN_REFRESH_SKEW_MS || accessTokenIsExpiring(activeToken)
-
-            if (isExpiring && refreshToken) {
-              // Only the waiting is bounded. The grant itself always runs to the end and
-              // its new token is kept and saved, so a late reply is never thrown away.
-              const refreshed = await waitAtMost(
-                refreshSynapseCredential({ ...cred, refreshToken }),
-                options?.refreshWaitMs ?? SYNAPSE_CHAT_REFRESH_WAIT_MS,
-              )
-              if (refreshed) activeToken = refreshed
-              // Keep the chat path's guarantee: the rotated token is saved before use.
-              await synapseCredentialState.save
-            }
-
+            const activeToken = await activeBearer()
             // Parse request body for logging and tool sanitization
             let requestBodyJson: any = null
             let sanitizedBody = init?.body
@@ -1275,16 +1256,7 @@ export async function SynapseAuthPlugin(input: PluginInput, options?: SynapsePlu
                 if (virtualRoute) {
                   requestBodyJson.model = virtualRoute.model
                 }
-                if (requestBodyJson.tools && Array.isArray(requestBodyJson.tools)) {
-                  for (const t of requestBodyJson.tools) {
-                    if (t.function?.parameters) {
-                      t.function.parameters = sanitizeJsonSchemaForOpenAI(t.function.parameters)
-                    }
-                  }
-                }
-                if (Array.isArray(requestBodyJson.messages)) {
-                  requestBodyJson.messages = normalizeSystemMessages(requestBodyJson.messages)
-                }
+                normalizeSynapseBody(requestBodyJson)
                 sanitizedBody = JSON.stringify(requestBodyJson)
                 sessionObserver.logDiagnostic(
                   {
@@ -1717,26 +1689,8 @@ export async function SynapseAuthPlugin(input: PluginInput, options?: SynapsePlu
               }
             }
 
-            if (activeToken && activeToken !== "synapse-local") {
-              headers.set("authorization", `Bearer ${activeToken}`)
-              headers.set("x-api-key", activeToken)
-            } else {
-              headers.delete("authorization")
-              headers.delete("x-api-key")
-            }
-            headers.set("x-task-type", virtualRoute?.taskType ?? "code")
-            if (virtualRoute?.role) headers.set("x-synapse-role", virtualRoute.role)
-            if (virtualRoute?.qualityTier && !headers.has("x-quality-tier")) {
-              headers.set("x-quality-tier", virtualRoute.qualityTier)
-            }
-            headers.set("User-Agent", `opencode/${InstallationVersion}`)
+            const baseTier = applySynapseHeaders(headers, activeToken, requestBodyJson?.model, privacyTier, virtualRoute)
             if (!headers.has("x-correlation-id")) headers.set(CORRELATION_ID_HEADER, correlationId)
-            // #101: set last, so no provider or request header can remove or widen it.
-            if (privacyTier) headers.set("x-privacy-tier", privacyTier)
-
-            // #258: a caller-set tier wins. A missing or junk header falls back to the
-            // model's declared tier, or balanced. Escalation still bumps on top.
-            const baseTier = baseQualityTier(headers.get("x-quality-tier"), requestBodyJson?.model)
             const appliedTier = escalations.resolveTier(sessionKey, baseTier, {
               localOnly: headers.get("x-privacy-tier") === "local-only",
             })

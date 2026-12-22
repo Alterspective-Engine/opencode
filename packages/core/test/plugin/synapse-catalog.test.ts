@@ -1,4 +1,7 @@
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import { Effect } from "effect"
+import { SessionRunnerModel } from "../../src/session/runner/model"
 import { describe, expect, test } from "bun:test"
 import { SynapseCatalog } from "../../src/plugin/synapse-catalog"
 
@@ -116,7 +119,13 @@ test("poll rereads rotating OAuth credentials even without a switch, changes cha
   })
   let next = { ...auth, accountID: "one" }
   const reloaded: string[] = []
-  const poll = catalog.poll(Effect.sync(() => next), () => Effect.sync(() => { reloaded.push(catalog.apiKey) }))
+  const poll = catalog.poll(
+    Effect.sync(() => next),
+    () =>
+      Effect.sync(() => {
+        reloaded.push(catalog.apiKey)
+      }),
+  )
   await Effect.runPromise(poll)
   next = { ...next, token: "rotated" }
   await Effect.runPromise(poll)
@@ -138,7 +147,10 @@ test("switch discards a slow credential lookup and pauses polling through sign-o
   const started = Promise.withResolvers<void>()
   const late = Promise.withResolvers<typeof auth>()
   const catalog = new SynapseCatalog({ ...defaults, fetch: async () => live("current") })
-  const read = Effect.promise(() => { started.resolve(); return late.promise })
+  const read = Effect.promise(() => {
+    started.resolve()
+    return late.promise
+  })
   const reload = () => Effect.void
   const old = Effect.runPromise(catalog.poll(read, reload))
   await started.promise
@@ -155,8 +167,10 @@ test("rotation under the same login discards an outstanding reply even on offlin
   const late = Promise.withResolvers<Response>()
   const catalog = new SynapseCatalog({
     ...defaults,
-    fetch: async (_, init) => new Headers(init.headers).get("authorization") === "Bearer old"
-      ? late.promise : new Response(null, { status: 503 }),
+    fetch: async (_, init) =>
+      new Headers(init.headers).get("authorization") === "Bearer old"
+        ? late.promise
+        : new Response(null, { status: 503 }),
   })
   const pending = catalog.refresh({ token: "old", expired: false, accountID: "same" })
   await catalog.refresh({ token: "new", expired: false, accountID: "same" })
@@ -183,21 +197,90 @@ test("a second switch starts discovery while the previous response is still held
   })
   let token = "second"
   const seen: string[] = []
-  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const read = Effect.sync(() => ({ token, expired: false }))
-    const change = yield* catalog.switches(Effect.gen(function* () {
-      yield* catalog.poll(read, () => Effect.void, true)
-      seen.push(catalog.apiKey)
-      if (catalog.entries.third) published.resolve()
-    }))
-    yield* change()
-    yield* Effect.promise(() => started.promise)
-    token = "third"
-    yield* change()
-    yield* Effect.promise(() => published.promise)
-    old.resolve(live("second"))
-    yield* Effect.yieldNow
-    expect(seen).toEqual(["third"])
-    expect(catalog.entries.second).toBeUndefined()
-  })))
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const read = Effect.sync(() => ({ token, expired: false }))
+        const change = yield* catalog.switches(
+          Effect.gen(function* () {
+            yield* catalog.poll(read, () => Effect.void, true)
+            seen.push(catalog.apiKey)
+            if (catalog.entries.third) published.resolve()
+          }),
+        )
+        yield* change()
+        yield* Effect.promise(() => started.promise)
+        token = "third"
+        yield* change()
+        yield* Effect.promise(() => published.promise)
+        old.resolve(live("second"))
+        yield* Effect.yieldNow
+        expect(seen).toEqual(["third"])
+        expect(catalog.entries.second).toBeUndefined()
+      }),
+    ),
+  )
+})
+
+test("a valid empty or fully filtered snapshot retires dynamic models immediately", async () => {
+  let reply = live()
+  const catalog = new SynapseCatalog({ ...defaults, fetch: async () => reply })
+  for (const data of [
+    [],
+    [{ ...item, routable: false }],
+    [{ ...item, loaded: false }],
+    [{ ...item, residency: "cloud" }],
+    [{ ...item, capabilities: { ...item.capabilities, tools: false } }],
+  ]) {
+    reply = live()
+    await catalog.refresh(auth)
+    expect(catalog.entries.a).toBeDefined()
+    reply = Response.json({ object: "list", data })
+    expect(await catalog.refresh(auth)).toBe(true)
+    expect(catalog.status).toBe("live")
+    expect(catalog.delay()).toBe(300_000)
+    expect(catalog.entries.a).toBeUndefined()
+    expect(catalog.entries.auto).toBeDefined()
+    reply = new Response(null, { status: 503 })
+    await catalog.refresh(auth)
+    expect(catalog.entries.a).toBeUndefined()
+    reply = live("b")
+    await catalog.refresh(auth)
+    expect(catalog.entries.b).toBeDefined()
+  }
+})
+
+test("malformed or partial responses cannot revoke the last valid snapshot", async () => {
+  let reply = live()
+  const catalog = new SynapseCatalog({ ...defaults, fetch: async () => reply })
+  await catalog.refresh(auth)
+  for (const invalid of [
+    { data: null },
+    { object: "error", data: [] },
+    { error: {}, data: [] },
+    { data: [{}] },
+    { data: [item, item] },
+    { data: [{ ...item, loaded: "no" }] },
+    {
+      data: [
+        { ...item, id: "b" },
+        { ...item, capabilities: null },
+      ],
+    },
+  ]) {
+    reply = Response.json(invalid)
+    await catalog.refresh(auth)
+    expect(catalog.status).toBe("offline")
+    expect(catalog.entries.a).toBeDefined()
+    expect(catalog.entries.b).toBeUndefined()
+  }
+})
+
+test("an unavailable exact pin keeps the requested identity and explains the selection", () => {
+  const error = new SessionRunnerModel.ModelUnavailableError({
+    providerID: Provider.ID.make("synapse"),
+    modelID: Model.ID.make("withdrawn-model"),
+  })
+  expect(error.message).toContain("synapse/withdrawn-model")
+  expect(error.message).toContain("pin is unchanged")
 })

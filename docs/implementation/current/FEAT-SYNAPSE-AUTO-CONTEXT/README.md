@@ -1,6 +1,6 @@
 # Keeping OpenCodeAlt history intact on Synapse Auto
 
-[Issue 341](https://github.com/Alterspective-Engine/opencode/issues/341)
+[Initial support](https://github.com/Alterspective-Engine/opencode/issues/341) · [Recovery when capacity is unknown](https://github.com/Alterspective-Engine/opencode/issues/346)
 
 ## Why sessions summarise early
 
@@ -13,7 +13,9 @@ Synapse can route successive turns to different instances with different effecti
 1. Let the existing compaction service decide when an automatic summary is due. Ordinary short turns incur no extra request.
 2. For eligible `synapse/auto` HTTP chat turns, prepare the intact conversation once with the requested reply allowance, tool definitions, system instructions, session affinity and provider authentication. Send a non-streaming copy to the configured Synapse endpoint at `POST /v1/route/explain`. This uploads the prompt again to the same authenticated Synapse gateway without requesting a completion. The gateway uses the chat request body to estimate size. A token count alone cannot represent this request. Redirects are refused.
 3. Keep the prepared turn only when Synapse confirms an on-premises route with a named model, instance and credible token estimate. Send it as Auto with local-only privacy. The gateway still chooses the serving instance and enforces spend controls on the real chat request. A dry run confers no reservation. No other session or subsequent turn inherits the admission.
-4. On a failed check, malformed response, denied route or three-second timeout, use the existing summary policy. Explicit pins, manual summaries, disabled automatic compaction, native compaction and overflow recovery keep their existing behavior. A confirmed overflow uses the runner's existing bounded recovery before durable output. This change adds no tool replay.
+4. A valid size refusal names the model and reports an estimated token count above the limit. Only that result authorises ordinary automatic summarisation for an eligible turn. A transient transport error, server error or three-second timeout allows one further check. The client stops the step if capacity remains unknown, preserving the conversation for retry. A cancellation stops the check immediately.
+5. The first-party Synapse plugin uses the same active credential, token renewal, tool and system-message preparation, code task and local-only routing for the dry run and the actual turn. A missing credential, an untrusted endpoint or an ambiguous route response leaves capacity unknown. Check the connection and retry the turn.
+6. Explicit pins, manual summaries, disabled automatic compaction, native compaction and actual overflow recovery keep their existing behavior.
 
 This leaves the model picker and its displayed limit unchanged. The client cannot restore history already summarised in earlier turns.
 
@@ -26,7 +28,7 @@ $env:SYNAPSE_PRIVACY_TIER = "local-only"
 bun run --conditions=browser packages/cli/src/index.alterspective.ts --standalone
 ```
 
-Select **Alterspective Synapse / auto**. For a custom endpoint, the provider's chat URL must match `SYNAPSE_BASE_URL` plus `/chat/completions`. Use HTTPS except on loopback. A missing bearer token or session identifier prevents a probe. Credentials injected only after transport preparation may be unavailable to the check.
+Select **Alterspective Synapse / auto**. For a custom endpoint, the provider's chat URL must match `SYNAPSE_BASE_URL` plus `/chat/completions`. Use HTTPS except on loopback. A missing bearer token or session identifier prevents a probe. The check never authorises chat through a proxy that supplies credentials only after transport preparation.
 
 | Process setting | Effect |
 | --- | --- |
