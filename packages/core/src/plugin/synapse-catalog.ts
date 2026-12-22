@@ -182,7 +182,8 @@ const row = z.object({
   id: z.string().trim().min(1),
   capabilities: z
     .object({
-      ops: z.array(z.string().min(1)).min(1).optional(),
+      // The gateway reports an empty array when the adapter has no operations.
+      ops: z.array(z.string().min(1)).optional(),
       tools: z.boolean(),
       reasoning: z.union([z.string(), z.boolean()]).optional(),
       suitability: z.record(z.string(), z.number()).optional(),

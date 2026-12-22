@@ -250,6 +250,27 @@ test("a valid empty or fully filtered snapshot retires dynamic models immediatel
   }
 })
 
+test("empty operations withdraw a model without blocking other live choices", async () => {
+  let reply = live()
+  const catalog = new SynapseCatalog({ ...defaults, fetch: async () => reply })
+  const withdrawn = { ...item, capabilities: { tools: false, ops: [] } }
+  await catalog.refresh(auth)
+  expect(catalog.entries.a).toBeDefined()
+
+  reply = Response.json({ object: "list", data: [withdrawn] })
+  expect(await catalog.refresh(auth)).toBe(true)
+  expect(catalog.status).toBe("live")
+  expect(catalog.delay()).toBe(300_000)
+  expect(catalog.entries.a).toBeUndefined()
+
+  const noChat = { ...item, capabilities: { tools: true, ops: [] } }
+  reply = Response.json({ object: "list", data: [noChat, { ...item, id: "b" }] })
+  expect(await catalog.refresh(auth)).toBe(true)
+  expect(catalog.status).toBe("live")
+  expect(catalog.entries.a).toBeUndefined()
+  expect(catalog.entries.b).toBeDefined()
+})
+
 test("malformed or partial responses cannot revoke the last valid snapshot", async () => {
   let reply = live()
   const catalog = new SynapseCatalog({ ...defaults, fetch: async () => reply })
@@ -261,6 +282,7 @@ test("malformed or partial responses cannot revoke the last valid snapshot", asy
     { data: [{}] },
     { data: [item, item] },
     { data: [{ ...item, loaded: "no" }] },
+    { data: [{ ...item, capabilities: { tools: false, ops: [""] } }] },
     {
       data: [
         { ...item, id: "b" },
