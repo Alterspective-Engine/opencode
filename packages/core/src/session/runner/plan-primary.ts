@@ -53,18 +53,32 @@ export const planPrimary = Effect.fn("SessionRunner.planPrimary")(function* (
   // Only prepare early if compaction actually becomes due. An unclipped reply budget is
   // intentional here. The gateway must fit the whole prompt AND the requested reply.
   let admitted: Effect.Success<ReturnType<typeof primary>> | undefined
+  let unknown = false
   const defer =
     recoverOverflow && canProbe(loaded.model)
       ? Effect.gen(function* () {
           const candidate = yield* primary()
           const local = yield* fitsLocalRoute(candidate.request)
-          if (!local) return false
+          if (local === "overflow") return false
+          if (local === "unknown") {
+            unknown = true
+            return true
+          }
           admitted = { ...candidate, request: local }
           return true
         })
       : undefined
   const result = yield* compaction.compact({ reason: "auto", context: loaded, estimate, defer })
   if (result.status !== "skipped") return result
+  if (unknown)
+    return {
+      status: "failed" as const,
+      error: {
+        type: "synapse.context-unconfirmed",
+        message:
+          "Synapse could not confirm local capacity for this turn. History is intact. Check your sign-in and retry.",
+      },
+    }
   if (!admitted) yield* compaction.precompute(Effect.succeed(loaded), estimate)
   const prepared = admitted ?? (yield* primary(estimate))
   return { status: "ready" as const, prepared, estimate, stepLimitReached }

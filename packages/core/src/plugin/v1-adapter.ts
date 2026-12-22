@@ -11,11 +11,10 @@ import { Integration } from "../integration.js"
 import {
   SYNAPSE_DEFAULT_CONTEXT,
   SYNAPSE_PROVIDER_ID,
-  isSynapseRefreshSuccessor,
-  readStoredSynapseCredential,
   writeAuthJsonEntry,
 } from "./synapse-models.js"
-import { SYNAPSE_DEFAULT_INFERENCE_URL } from "./synapse.js"
+import { readLegacyAuth, bindPreflight } from "./synapse-legacy-auth.js"
+import { SynapseAuthPlugin, SYNAPSE_DEFAULT_INFERENCE_URL } from "./synapse.js"
 import { syncRefreshedSynapseCredential } from "./provider/synapse.js"
 
 export type V1PluginFn = (input: PluginInput) => Promise<Hooks>
@@ -466,71 +465,14 @@ export function fromLegacyV1Plugin(id: string, fn: V1PluginFn) {
       if (hooks.auth?.loader) {
         const authHook = hooks.auth
         let lastBearerKey: string | undefined
-        const getAuth = async () => {
-          const stored = await readStoredSynapseCredential().catch(() => undefined)
-          const envKey = process.env.SYNAPSE_API_KEY?.trim() || process.env.GPAAS_API_KEY?.trim()
-          if (authHook.provider === SYNAPSE_PROVIDER_ID && Option.isSome(credentials)) {
-            const saved = await Effect.runPromiseWith(runtime)(
-              credentials.value.list(Integration.ID.make(SYNAPSE_PROVIDER_ID)),
-            ).catch(() => [])
-            const active = saved.at(-1)?.value
-            if (active?.type === "key" && active.key.trim()) {
-              return { type: "api" as const, key: active.key.trim() } as any
-            }
-            if (active?.type === "oauth" && active.access.trim()) {
-              if (isSynapseRefreshSuccessor(stored, active)) {
-                return {
-                  type: "oauth" as const,
-                  key: stored.token,
-                  access: stored.token,
-                  refresh: stored.refreshToken,
-                  expires: stored.expiresAt ?? 0,
-                  metadata: {
-                    refreshToken: stored.refreshToken,
-                    expiresAt: stored.expiresAt ? String(stored.expiresAt) : undefined,
-                    clientId: stored.clientId,
-                    clientSecret: stored.clientSecret,
-                    issuer: stored.issuer,
-                  },
-                } as any
-              }
-              return {
-                type: "oauth" as const,
-                key: active.access.trim(),
-                access: active.access.trim(),
-                refresh: active.refresh,
-                expires: active.expires,
-                metadata: {
-                  refreshToken: active.refresh || undefined,
-                  expiresAt: active.expires ? String(active.expires) : undefined,
-                  ...active.metadata,
-                },
-              } as any
-            }
-          }
-          if (stored?.token) {
-            return {
-              type: (stored.refreshToken ? "oauth" : "api") as "oauth" | "api",
-              key: stored.token,
-              access: stored.token,
-              refresh: stored.refreshToken ?? "",
-              expires: stored.expiresAt ?? 0,
-              metadata: {
-                refreshToken: stored.refreshToken,
-                expiresAt: stored.expiresAt ? String(stored.expiresAt) : undefined,
-                clientId: stored.clientId,
-                clientSecret: stored.clientSecret,
-                issuer: stored.issuer,
-              },
-            } as any
-          }
-          if (envKey) {
-            return { type: "api" as const, key: envKey } as any
-          }
-          if (authHook.provider === SYNAPSE_PROVIDER_ID) {
-            return { type: "api" as const, key: lastBearerKey || "synapse-local" } as any
-          }
-          return undefined as any
+        const getAuth = (fallback = lastBearerKey) =>
+          readLegacyAuth(authHook.provider, fallback, Option.isSome(credentials)
+            ? () => Effect.runPromiseWith(runtime)(credentials.value.list(Integration.ID.make(SYNAPSE_PROVIDER_ID)))
+            : undefined)
+        if (fn === SynapseAuthPlugin && authHook.provider === SYNAPSE_PROVIDER_ID) {
+          yield* ctx.session.hook("model.request", (event) =>
+            Effect.sync(() => bindPreflight(event.headers, authHook, getAuth)),
+            { providerID: SYNAPSE_PROVIDER_ID })
         }
         let loadedPromise: Promise<Record<string, any>> | undefined
         yield* ctx.session.hook(

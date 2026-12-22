@@ -24,7 +24,9 @@ import { Agent } from "@opencode/core/agent"
 import { AbsolutePath } from "@opencode/core/schema"
 import { testEffect } from "./lib/effect"
 import { planPrimary } from "@opencode/core/session/runner/plan-primary"
-import { Effect, Layer, Schema } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer, Schema } from "effect"
+import { SynapseAuthPlugin } from "../src/plugin/synapse"
+import { bindPreflight } from "../src/plugin/synapse-legacy-auth"
 
 const saved = new Map(
   ["SYNAPSE_BASE_URL", "SYNAPSE_PRIVACY_TIER", "OPENCODE_EXPERIMENTAL_SYNAPSE_AUTO_CONTEXT"].map(
@@ -89,6 +91,7 @@ test("an authenticated dry run checks the full turn with its output and tools wi
     headers: { ...initial.headers, "X-Privacy-Tier": "cloud-ok", "X-Task-Type": "general" },
   }
   const kept = await Effect.runPromise(fitsLocalRoute(original))
+  if (typeof kept === "string") throw Error(kept)
   expect(kept?.messages).toBe(original.messages)
   expect(kept?.headers?.["x-privacy-tier"]).toBe("local-only")
   expect(new Headers(kept?.headers).get("x-privacy-tier")).toBe("local-only")
@@ -97,8 +100,8 @@ test("an authenticated dry run checks the full turn with its output and tools wi
   expect(new URL(req.url).pathname).toBe("/v1/route/explain")
   expect(req.headers.get("authorization") === "Bearer " + credential).toBe(true)
   expect(req.headers.get("x-session-id")).toBe("a")
-  expect(req.headers.get("x-task-type")).toBe("general")
-  expect(new Headers(kept?.headers).get("x-task-type")).toBe("general")
+  expect(req.headers.get("x-task-type")).toBe("code")
+  expect(new Headers(kept?.headers).get("x-task-type")).toBe("code")
   expect(req.headers.get("x-quality-tier")).toBe("balanced")
   expect(req.headers.get("x-privacy-tier")).toBe("local-only")
   const body = (await req.json()) as {
@@ -125,25 +128,27 @@ test("a session cannot borrow admission from another session or an earlier turn"
   )
   const run = (id: string) => Effect.runPromise(fitsLocalRoute(f.request(id)))
   const [a, b] = await Promise.all([run("a"), run("b")])
-  expect(a).toBeDefined()
-  expect(b).toBeUndefined()
+  expect(typeof a).toBe("object")
+  expect(b).toBe("unknown")
   available = false
-  expect(await run("a")).toBeUndefined()
+  expect(await run("a")).toBe("unknown")
 })
 
-test("unknown, restricted, failed or ambiguous responses cannot defer a checkpoint", async () => {
+test("unknown, restricted, failed or ambiguous responses cannot authorise a checkpoint", async () => {
   const replies = [
     Response.json({ ...route, route: { ...route.route, residency: "cloud" } }),
     Response.json({ ...route, error: { code: "no_route" } }),
     Response.json({ routed: true }),
     Response.json({ ...route, estimatedTokens: 1 }),
     Response.json(route, { status: 401 }),
-    new Response(null, { status: 503 }),
+    new Response(null, { status: 403 }),
     new Response("not JSON"),
+    new Response("not JSON"),
+    new Response(null, { status: 302, headers: { location: "/v1/chat/completions" } }),
     new Response(null, { status: 302, headers: { location: "/v1/chat/completions" } }),
   ]
   using f = setup(() => replies.shift()!)
-  for (let i = 0; i < 8; i++) expect(await Effect.runPromise(fitsLocalRoute(f.request()))).toBeUndefined()
+  for (let i = 0; i < 8; i++) expect(await Effect.runPromise(fitsLocalRoute(f.request()))).toBe("unknown")
   expect(replies).toHaveLength(0)
 })
 
@@ -166,13 +171,13 @@ test("pins, a changed destination, disabled mode and forced cloud-ok skip the pr
   process.env.SYNAPSE_PRIVACY_TIER = "cloud-ok"
   expect(canProbe(f.resolved("auto"))).toBe(false)
   process.env.SYNAPSE_BASE_URL = "https://example.invalid/v1"
-  expect(await Effect.runPromise(fitsLocalRoute(f.request()))).toBeUndefined()
+  expect(await Effect.runPromise(fitsLocalRoute(f.request()))).toBe("unknown")
   expect(calls).toBe(0)
 })
 
-test("a stalled route check returns control to compaction", async () => {
+test("two stalled route checks preserve unknown capacity", async () => {
   using f = setup(() => new Promise<Response>(() => {}))
-  expect(await Effect.runPromise(fitsLocalRoute(f.request()))).toBeUndefined()
+  expect(await Effect.runPromise(fitsLocalRoute(f.request()))).toBe("unknown")
 }, 8000)
 
 const client = Layer.mock(LLMClient.Service)({
@@ -228,13 +233,17 @@ const insertSession = (id: Session.ID) =>
   })
 
 it.live(
-  "the runner probes only at the compaction boundary and keeps the full reply allowance",
+  "a 300k session pauses after two 503s and preserves its sentinel through a later 503 and recovery",
   () =>
     Effect.gen(function* () {
       let probes = 0
-      using f = setup(() => {
+      const replies = [503, 503, 503, 200]
+      using f = setup(async (wire) => {
+        expect(new URL(wire.url).pathname).toBe("/v1/route/explain")
+        expect(await wire.text()).toContain("Keep the earlier decision")
         probes++
-        return Response.json(route)
+        const status = replies.shift()
+        return Response.json({ ...route, estimatedTokens: 316384 }, { status })
       })
       const compaction = yield* SessionCompaction.Service
       const request = yield* SessionModelRequest.Service
@@ -259,10 +268,16 @@ it.live(
       })
       expect((yield* planPrimary(input(100), 1, request, compaction, true)).status).toBe("ready")
       expect(probes).toBe(0)
-      const plan = yield* planPrimary(input(235000), 1, request, compaction, true)
+      const large = input(300000)
+      const saved = JSON.stringify(large.messages)
+      const blocked = yield* planPrimary(large, 1, request, compaction, true)
+      expect(blocked).toMatchObject({ status: "failed", error: { type: "synapse.context-unconfirmed" } })
+      expect(probes).toBe(2)
+      expect(JSON.stringify(large.messages)).toBe(saved)
+      const plan = yield* planPrimary(large, 1, request, compaction, true)
       expect(plan.status).toBe("ready")
       if (plan.status !== "ready") return
-      expect(probes).toBe(1)
+      expect(probes).toBe(4)
       expect(plan.prepared.request.generation?.maxTokens).toBe(16384)
       expect(JSON.stringify(plan.prepared.request.messages)).toContain("Keep the earlier decision")
       expect(plan.prepared.request.headers?.["x-task-type"]).toBe("code")
@@ -270,3 +285,95 @@ it.live(
     }),
   15000,
 )
+
+test("only a consistent Synapse size refusal can release the original automatic checkpoint", async () => {
+  const error = {
+    code: "context_overflow",
+    reason: "context_overflow",
+    httpStatus: 400,
+    model: "small",
+    maxTokens: 200000,
+    actualTokens: 316384,
+  }
+  const refusal = { routed: false, estimatedTokens: error.actualTokens, error }
+  const replies = [
+    { ...refusal, route: route.route },
+    { ...refusal, estimatedTokens: 1 },
+    { ...refusal, error: { ...error, maxTokens: 400000 } },
+    { ...refusal, error: { ...error, code: "capacity" } },
+    refusal,
+  ]
+  using f = setup(() => Response.json(replies.shift()))
+  for (let i = 0; i < 4; i++) expect(await Effect.runPromise(fitsLocalRoute(f.request()))).toBe("unknown")
+  expect(await Effect.runPromise(fitsLocalRoute(f.request()))).toBe("overflow")
+  expect(replies).toHaveLength(0)
+})
+
+test("interrupting a pending probe never retries or initiates a checkpoint", async () => {
+  const sent = Promise.withResolvers<void>()
+  let count = 0
+  using f = setup(() => {
+    count++
+    sent.resolve()
+    return new Promise<Response>(() => {})
+  })
+  const fiber = Effect.runFork(fitsLocalRoute(f.request()))
+  await sent.promise
+  await Effect.runPromise(Fiber.interrupt(fiber))
+  const result = await Effect.runPromise(Fiber.await(fiber))
+  expect(Exit.isFailure(result) && Cause.hasInterrupts(result.cause)).toBe(true)
+  expect(count).toBe(1)
+})
+
+test("expired device sign-in renews once and shares the transport's routing headers", async () => {
+  let grants = 0
+  const fresh = crypto.randomUUID()
+  const seen: Headers[] = []
+  using f = setup((wire) => {
+    seen.push(wire.headers)
+    return Response.json(route)
+  })
+  const provider = await SynapseAuthPlugin(
+    {
+      directory: "",
+      worktree: "",
+      project: {},
+      serverUrl: new URL("https://example.invalid"),
+      $: Bun.$,
+      client: { auth: { set: async () => ({}) } },
+    },
+    {
+      refreshLock: (run) => run(),
+      tokenUrl: "https://example.invalid/token",
+      fetch: Object.assign(
+        async () => {
+          grants++
+          return Response.json({ access_token: fresh, refresh_token: crypto.randomUUID(), expires_in: 3600 })
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    },
+  )
+  if (!provider.auth) throw Error("No auth hook")
+  const expired = { type: "oauth", access: credential, refresh: crypto.randomUUID(), expires: 1 }
+  const request = f.request()
+  if (!request.headers) throw Error("No prepared request headers")
+  bindPreflight(request.headers, provider.auth, async () => expired)
+  expect(typeof (await Effect.runPromise(fitsLocalRoute(request)))).toBe("object")
+  const loaded = await provider.auth.loader?.(async () => expired, { id: "synapse", models: {} })
+  if (typeof loaded?.fetch !== "function") throw Error("No chat loader")
+  await loaded.fetch(process.env.SYNAPSE_BASE_URL + "/chat/completions", {
+    method: "POST",
+    headers: { "x-session-id": "a", "x-task-type": "general" },
+    body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "test" }] }),
+  })
+  expect(grants).toBe(1)
+  expect(seen).toHaveLength(2)
+  for (const headers of seen) {
+    expect(headers.get("authorization") === "Bearer " + fresh).toBe(true)
+    expect(headers.get("x-api-key") === fresh).toBe(true)
+    expect(headers.get("x-task-type")).toBe("code")
+    expect(headers.get("x-quality-tier")).toBe("balanced")
+    expect(headers.get("x-privacy-tier")).toBe("local-only")
+  }
+})
